@@ -3,7 +3,13 @@ const asyncHandler = require("../../utils/asyncHandler");
 const { query } = require("../../db/pool");
 const { parseBoundedLimit, requireSafeId } = require("../../utils/securityValidation");
 const { extractRole } = require("../../utils/roleGuard");
-const { createNotification, ensureNotificationsTable, inferNotificationEventId } = require("../../utils/notificationService");
+const {
+  createNotification,
+  emitUserNotificationEvent,
+  ensureNotificationsTable,
+  inferNotificationEventId,
+  subscribeUserNotifications
+} = require("../../utils/notificationService");
 const { syncStudentAutoReminders } = require("../../utils/studentAutoReminders");
 const { getOrCreateVapidKeys, saveUserPushSubscription, sendWebPushToUser } = require("../../utils/webPushService");
 const {
@@ -56,6 +62,53 @@ function mapNotificationRow(row) {
     read: row.read_at != null
   };
 }
+
+router.get(
+  "/stream",
+  asyncHandler(async (req, res) => {
+    await ensureNotificationsTable();
+
+    const requesterUserId = resolveRequesterUserId(req);
+    if (!requesterUserId) {
+      return res.status(401).json({ message: "Tidak terautentikasi." });
+    }
+    requireSafeId(requesterUserId, "userId");
+
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    if (typeof res.flushHeaders === "function") {
+      res.flushHeaders();
+    }
+
+    const writeEvent = (eventName, payload) => {
+      try {
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+      } catch (_err) {
+        // Ignore write failure when socket closes
+      }
+    };
+
+    writeEvent("connected", {
+      userId: requesterUserId,
+      timestamp: new Date().toISOString()
+    });
+
+    const unsubscribe = subscribeUserNotifications(requesterUserId, (payload) => {
+      writeEvent("notification", payload);
+    });
+
+    const pingInterval = setInterval(() => {
+      writeEvent("ping", { timestamp: new Date().toISOString() });
+    }, 25000);
+
+    req.on("close", () => {
+      clearInterval(pingInterval);
+      unsubscribe();
+    });
+  })
+);
 
 router.get(
   "/",
@@ -253,6 +306,8 @@ router.patch(
       [requesterUserId]
     );
 
+    emitUserNotificationEvent(requesterUserId, { type: "refresh", reason: "read_all" });
+
     res.json({
       message: "Semua notifikasi ditandai sudah dibaca.",
       updatedCount: result.rowCount
@@ -286,6 +341,8 @@ router.patch(
     if (result.rowCount === 0) {
       return res.status(404).json({ message: "Notifikasi tidak ditemukan." });
     }
+
+    emitUserNotificationEvent(requesterUserId, { type: "refresh", reason: "read_one", id: req.params.id });
 
     res.json({
       message: "Notifikasi ditandai sudah dibaca.",
@@ -324,6 +381,8 @@ router.patch(
       return res.status(404).json({ message: "Notifikasi tidak ditemukan." });
     }
 
+    emitUserNotificationEvent(requesterUserId, { type: "refresh", reason: "read_one", id: req.params.id });
+
     res.json({
       message: "Notifikasi ditandai sudah dibaca.",
       id: result.rows[0].id,
@@ -353,6 +412,8 @@ router.patch(
       `,
       [requesterUserId]
     );
+
+    emitUserNotificationEvent(requesterUserId, { type: "refresh", reason: "read_all" });
 
     res.json({ message: "Semua notifikasi ditandai sudah dibaca." });
   })
@@ -429,7 +490,7 @@ router.post(
     const syncResult = await syncStudentAutoReminders({
       userId: requesterUserId,
       role: requesterRole,
-      forceCheck: true
+      forceCheck: Boolean(req.body?.force)
     });
     res.json({
       message: "Sinkronisasi pengingat piket dan deadline tugas selesai.",
@@ -456,6 +517,7 @@ router.post(
     const result = await saveUserPushSubscription({
       userId: requesterUserId,
       subscription: req.body?.subscription || req.body,
+      previousEndpoint: req.body?.previousEndpoint || null,
       userAgent: req.get("user-agent") || null
     });
     res.json(result);
@@ -476,15 +538,13 @@ router.post(
       await syncStudentAutoReminders({
         userId: requesterUserId,
         role: requesterRole,
-        forceCheck: true
+        forceCheck: false
       }).catch(() => {});
     }
 
     const {
       title = "🔔 Notifikasi STAS-RG Aktif!",
       body = "Pengingat piket, deadline tugas riset, dan chat grup riset siap tampil di layar utama HP Anda.",
-      delayMs = 0,
-      ensureUnread = true,
       forceCreate = false
     } = req.body || {};
 
@@ -494,7 +554,8 @@ router.post(
     );
     let unreadCount = Number(unreadRes.rows[0]?.cnt || 0);
 
-    if ((ensureUnread && unreadCount === 0) || forceCreate) {
+    // Only create/update the synthetic device notification row when explicitly requested.
+    if (Boolean(forceCreate)) {
       const notifId = `NTF-DEVICE-${requesterUserId}`;
       await query(
         `
@@ -527,28 +588,22 @@ router.post(
       title: String(title).slice(0, 160),
       body: String(body).slice(0, 500),
       type: "pengumuman",
-      tag: `stasrg-push-${Date.now()}`,
+      tag: "stasrg-test-push",
       url: targetUrl,
-      unreadCount: Math.max(1, unreadCount)
+      unreadCount: Math.max(0, unreadCount)
     };
 
     const immediatePush = await sendWebPushToUser(requesterUserId, pushPayload);
 
-    const boundedDelay = Math.min(10000, Math.max(0, Number(delayMs) || 0));
-    if (boundedDelay > 0) {
-      setTimeout(() => {
-        sendWebPushToUser(requesterUserId, {
-          ...pushPayload,
-          tag: `stasrg-push-delayed-${Date.now()}`
-        }).catch(() => {});
-      }, boundedDelay);
+    if (Boolean(forceCreate)) {
+      emitUserNotificationEvent(requesterUserId, { type: "refresh", reason: "test_push" });
     }
 
     res.json({
       ok: true,
-      unreadCount: Math.max(1, unreadCount),
+      unreadCount: Math.max(0, unreadCount),
       sentCount: immediatePush.sentCount,
-      scheduledDelayMs: boundedDelay
+      scheduledDelayMs: 0
     });
   })
 );

@@ -1,9 +1,55 @@
+const crypto = require("crypto");
 const { query } = require("../db/pool");
 const { getSettingsAsync, DEFAULT_SETTINGS } = require("../config/systemSettingsStore");
 const { sendWebPushToUser } = require("./webPushService");
 
 let notificationsTableReady = false;
 let notificationDispatchTableReady = false;
+const notificationStreamListeners = new Map();
+
+function subscribeUserNotifications(userId, listener) {
+  const normalizedUserId = String(userId || "").trim();
+  if (!normalizedUserId || typeof listener !== "function") {
+    return () => {};
+  }
+
+  let listeners = notificationStreamListeners.get(normalizedUserId);
+  if (!listeners) {
+    listeners = new Set();
+    notificationStreamListeners.set(normalizedUserId, listeners);
+  }
+  listeners.add(listener);
+
+  return () => {
+    const activeListeners = notificationStreamListeners.get(normalizedUserId);
+    if (!activeListeners) return;
+    activeListeners.delete(listener);
+    if (activeListeners.size === 0) {
+      notificationStreamListeners.delete(normalizedUserId);
+    }
+  };
+}
+
+function emitUserNotificationEvent(userId, payload = {}) {
+  const normalizedUserId = String(userId || "").trim();
+  if (!normalizedUserId) return;
+
+  const listeners = notificationStreamListeners.get(normalizedUserId);
+  if (!listeners || listeners.size === 0) return;
+
+  const eventPayload = {
+    timestamp: new Date().toISOString(),
+    ...payload
+  };
+
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(eventPayload);
+    } catch (_err) {
+      // Ignore closed/broken SSE listener callbacks
+    }
+  }
+}
 
 const EVENT_LABELS = new Map(
   ((DEFAULT_SETTINGS.notif || {}).events || []).map((item) => [item.id, item.label])
@@ -171,6 +217,14 @@ async function createNotification({
   );
 
   setImmediate(() => {
+    emitUserNotificationEvent(recipientUserId, {
+      type: "created",
+      id: notificationId,
+      notificationType: type,
+      title,
+      body
+    });
+
     sendWebPushToUser(recipientUserId, {
       id: notificationId,
       type,
@@ -239,8 +293,66 @@ async function recordNotificationDispatch({
   );
 }
 
+/**
+ * Atomically claim a dispatch slot before creating/pushing a notification so
+ * concurrent scheduler and API sync calls cannot send duplicate reminders.
+ */
+async function dispatchNotificationOnce({
+  eventId,
+  recipientUserId,
+  referenceKey,
+  scheduleSlot = "",
+  notification = {},
+  payload = null
+}) {
+  await ensureNotificationDispatchTable();
+  const normalizedSlot = scheduleSlot == null ? "" : String(scheduleSlot);
+  const dispatchId = `NDL-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+
+  const claimResult = await query(
+    `
+    INSERT INTO notification_dispatch_logs (
+      id, event_id, recipient_user_id, reference_key, schedule_slot, payload
+    )
+    VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+    ON CONFLICT (event_id, recipient_user_id, reference_key, schedule_slot) DO NOTHING
+    RETURNING id
+    `,
+    [dispatchId, eventId, recipientUserId, referenceKey, normalizedSlot, JSON.stringify(payload || {})]
+  );
+
+  if (claimResult.rowCount === 0) {
+    return { sent: false, duplicate: true };
+  }
+
+  let notif;
+  try {
+    notif = await createNotification({
+      recipientUserId,
+      ...notification
+    });
+  } catch (err) {
+    await query(`DELETE FROM notification_dispatch_logs WHERE id = $1`, [dispatchId]).catch(() => {});
+    throw err;
+  }
+
+  if (!notif?.sent) {
+    await query(`DELETE FROM notification_dispatch_logs WHERE id = $1`, [dispatchId]).catch(() => {});
+    return { sent: false, skipped: true, reason: notif?.reason || null };
+  }
+
+  await query(
+    `UPDATE notification_dispatch_logs SET notification_id = $2 WHERE id = $1`,
+    [dispatchId, notif.id]
+  ).catch(() => {});
+
+  return { sent: true, id: notif.id };
+}
+
 module.exports = {
   createNotification,
+  dispatchNotificationOnce,
+  emitUserNotificationEvent,
   ensureNotificationDispatchTable,
   ensureNotificationsTable,
   getNotificationReminderSettings,
@@ -249,5 +361,6 @@ module.exports = {
   inferNotificationEventId,
   isNotificationEventEnabled,
   normalizeEventId,
-  recordNotificationDispatch
+  recordNotificationDispatch,
+  subscribeUserNotifications
 };

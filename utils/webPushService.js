@@ -199,16 +199,24 @@ function postHttpsBinary(urlStr, headers, bodyBuffer) {
   });
 }
 
-async function saveUserPushSubscription({ userId, subscription, userAgent = null }) {
+async function saveUserPushSubscription({ userId, subscription, previousEndpoint = null, userAgent = null }) {
   await ensurePushTables();
   const endpoint = String(subscription?.endpoint || "").trim();
   const p256dh = String(subscription?.keys?.p256dh || "").trim();
   const auth = String(subscription?.keys?.auth || "").trim();
+  const staleEndpoint = String(previousEndpoint || "").trim();
 
   if (!userId || !endpoint || !p256dh || !auth) {
     const err = new Error("Data push subscription tidak lengkap.");
     err.statusCode = 400;
     throw err;
+  }
+
+  if (staleEndpoint && staleEndpoint !== endpoint) {
+    await query(
+      `DELETE FROM user_push_subscriptions WHERE endpoint = $1 AND user_id = $2`,
+      [staleEndpoint, userId]
+    ).catch(() => {});
   }
 
   const subId = `PSUB-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
@@ -246,7 +254,7 @@ async function sendWebPushToUser(recipientUserId, payloadObj) {
       `SELECT COUNT(*)::int AS cnt FROM notifications WHERE recipient_user_id = $1 AND read_at IS NULL`,
       [recipientUserId]
     );
-    const unreadCount = Number(unreadRes.rows[0]?.cnt || 1);
+    const unreadCount = Number(unreadRes.rows[0]?.cnt ?? 0);
 
     const vapidKeys = await getOrCreateVapidKeys();
     const payloadJson = JSON.stringify({

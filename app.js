@@ -225,9 +225,10 @@ app.use(async function (req, res, next) {
     }
   }
 
-  // Fallback to Authorization header (for API/mobile clients)
+  // Fallback to Authorization header (for API/mobile clients and SSE EventSource streams)
   var authHeader = req.headers["authorization"];
-  if (!authHeader && req.method === "GET" && req.query && req.query.access_token && /\/chat\/mqtt-stream$/i.test(req.path || "")) {
+  var isSseTokenRoute = /(\/chat\/mqtt-stream|\/notifications\/stream)$/i.test(req.path || "");
+  if (!authHeader && req.method === "GET" && req.query && req.query.access_token && isSseTokenRoute) {
     authHeader = "Bearer " + String(req.query.access_token);
   }
 

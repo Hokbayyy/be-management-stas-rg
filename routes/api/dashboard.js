@@ -557,6 +557,42 @@ router.post(
   })
 );
 
+let ensureStudentDashboardSchemaPromise = null;
+
+async function ensureStudentDashboardSchema() {
+  if (!ensureStudentDashboardSchemaPromise) {
+    ensureStudentDashboardSchemaPromise = (async () => {
+      await query(`
+        ALTER TABLE students
+        ADD COLUMN IF NOT EXISTS wfh_quota INTEGER NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS jam_minggu_ini NUMERIC(5,2) NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS jam_minggu_target NUMERIC(5,2) NOT NULL DEFAULT 6
+      `);
+
+      await ensureStudentDocumentsTable();
+
+      await query(`
+        ALTER TABLE leave_requests
+        ADD COLUMN IF NOT EXISTS jenis_pengajuan TEXT NOT NULL DEFAULT 'cuti',
+        ADD COLUMN IF NOT EXISTS counts_against_leave_quota BOOLEAN NOT NULL DEFAULT TRUE,
+        ADD COLUMN IF NOT EXISTS counts_against_wfh_quota BOOLEAN NOT NULL DEFAULT FALSE
+      `);
+
+      await query(`
+        ALTER TABLE leave_requests
+        DROP CONSTRAINT IF EXISTS leave_requests_jenis_pengajuan_check,
+        ADD CONSTRAINT leave_requests_jenis_pengajuan_check
+          CHECK (jenis_pengajuan IN ('cuti', 'izin', 'sakit', 'wfh'))
+      `);
+    })().catch((err) => {
+      ensureStudentDashboardSchemaPromise = null;
+      throw err;
+    });
+  }
+
+  return ensureStudentDashboardSchemaPromise;
+}
+
 router.get(
   "/student",
   asyncHandler(async (req, res) => {
@@ -577,28 +613,7 @@ router.get(
 
     requireSafeId(userId, "userId");
 
-    await query(`
-      ALTER TABLE students
-      ADD COLUMN IF NOT EXISTS wfh_quota INTEGER NOT NULL DEFAULT 0,
-      ADD COLUMN IF NOT EXISTS jam_minggu_ini NUMERIC(5,2) NOT NULL DEFAULT 0,
-      ADD COLUMN IF NOT EXISTS jam_minggu_target NUMERIC(5,2) NOT NULL DEFAULT 6
-    `);
-
-    await ensureStudentDocumentsTable();
-
-    await query(`
-      ALTER TABLE leave_requests
-      ADD COLUMN IF NOT EXISTS jenis_pengajuan TEXT NOT NULL DEFAULT 'cuti',
-      ADD COLUMN IF NOT EXISTS counts_against_leave_quota BOOLEAN NOT NULL DEFAULT TRUE,
-      ADD COLUMN IF NOT EXISTS counts_against_wfh_quota BOOLEAN NOT NULL DEFAULT FALSE
-    `);
-
-    await query(`
-      ALTER TABLE leave_requests
-      DROP CONSTRAINT IF EXISTS leave_requests_jenis_pengajuan_check,
-      ADD CONSTRAINT leave_requests_jenis_pengajuan_check
-        CHECK (jenis_pengajuan IN ('cuti', 'izin', 'sakit', 'wfh'))
-    `);
+    await ensureStudentDashboardSchema();
 
     const studentResult = await query(
       `
@@ -637,7 +652,9 @@ router.get(
       todayAttendanceRows,
       letterRows,
       certRows,
-      settings
+      settings,
+      studentDocuments,
+      weeklyAttendanceHoursResult
     ] = await Promise.all([
       query(
         `
@@ -726,7 +743,28 @@ router.get(
         `,
         [studentId]
       ),
-      getSettingsAsync()
+      getSettingsAsync(),
+      fetchStudentDocuments(studentId, studentRow.status),
+      query(
+        `
+        SELECT COALESCE(
+          SUM(
+            GREATEST(
+              EXTRACT(EPOCH FROM (COALESCE(check_out_at, NOW()) - check_in_at)) / 3600.0,
+              0
+            )
+          ),
+          0
+        )::numeric(10,2) AS total_hours
+        FROM attendance_records
+        WHERE student_id = $1
+          AND status IN ('Hadir', 'WFH', 'Tugas Luar')
+          AND check_in_at IS NOT NULL
+          AND attendance_date >= date_trunc('week', (NOW() AT TIME ZONE 'Asia/Jakarta')::date)::date
+          AND attendance_date <= (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+        `,
+        [studentId]
+      )
     ]);
 
     const projects = researchRows.rows;
@@ -769,31 +807,10 @@ router.get(
 
     const wfhRemaining = Math.max(0, wfhQuota - wfhUsed);
 
-    const studentDocuments = await fetchStudentDocuments(studentId, studentRow.status);
     const uploadedStudentDocumentCount = studentDocuments.filter((item) => item.fileUrl || item.file_url).length;
     const dokSiapUnduh = letterRows.rows.filter((item) => item.status === "Siap Unduh").length + uploadedStudentDocumentCount;
     const todayAttendance = todayAttendanceRows.rows[0] || null;
     const certTerbitCount = certRows.rows.filter((item) => item.status === "Terbit").length;
-    const weeklyAttendanceHoursResult = await query(
-      `
-      SELECT COALESCE(
-        SUM(
-          GREATEST(
-            EXTRACT(EPOCH FROM (COALESCE(check_out_at, NOW()) - check_in_at)) / 3600.0,
-            0
-          )
-        ),
-        0
-      )::numeric(10,2) AS total_hours
-      FROM attendance_records
-      WHERE student_id = $1
-        AND status IN ('Hadir', 'WFH', 'Tugas Luar')
-        AND check_in_at IS NOT NULL
-        AND attendance_date >= date_trunc('week', (NOW() AT TIME ZONE 'Asia/Jakarta')::date)::date
-        AND attendance_date <= (NOW() AT TIME ZONE 'Asia/Jakarta')::date
-      `,
-      [studentId]
-    );
     const risetWeeklyHours = Number(weeklyAttendanceHoursResult.rows[0]?.total_hours || 0);
     const configuredRisetWeeklyTargetHours = Number(settings?.attendanceRules?.risetTargetWeeklyHours || 6);
     const configuredRisetWeeklyMinHours = Number(settings?.attendanceRules?.risetMinWeeklyHours || 4);

@@ -4,12 +4,11 @@ const { getJakartaDateIso } = require("./attendanceHistory");
 const { findNonWorkingDayForDate } = require("./holidays");
 const { addIsoDays } = require("./picketLeaveReplacement");
 const {
-  createNotification,
-  hasNotificationDispatch,
-  recordNotificationDispatch
+  dispatchNotificationOnce
 } = require("./notificationService");
 
 const lastCheckedByUserMap = new Map();
+const inflightSyncByUserMap = new Map();
 const CHECK_THROTTLE_MS = 60 * 1000;
 
 const INDONESIAN_DAY_NAMES = [
@@ -75,15 +74,6 @@ async function checkPicketRemindersForStudent({ userId, studentId, studentName, 
       const slotKey = isToday ? `piket_h0_${todayIso}` : `piket_h1_${todayIso}`;
       const referenceKey = `picket:${studentId}:${dateStr}`;
 
-      const alreadySent = await hasNotificationDispatch({
-        eventId: "piket_reminder",
-        recipientUserId: userId,
-        referenceKey,
-        scheduleSlot: slotKey
-      });
-
-      if (alreadySent) continue;
-
       const dayName = INDONESIAN_DAY_NAMES[getDayOfWeekFromIso(dateStr)] || "";
       const taskLabel = row.task_name ? ` (Tugas: ${row.task_name})` : "";
       const title = isToday
@@ -93,22 +83,16 @@ async function checkPicketRemindersForStudent({ userId, studentId, studentName, 
         ? `Halo ${studentName}, hari ini Anda terjadwal piket lab${taskLabel}. Jangan lupa melaksanakan piket dan mengunggah foto bukti piket di menu Piket.`
         : `Halo ${studentName}, besok (${dayName}, ${formatDateId(dateStr)}) Anda memiliki jadwal piket lab${taskLabel}. Pastikan hadir tepat waktu.`;
 
-      const notif = await createNotification({
+      const notif = await dispatchNotificationOnce({
+        eventId: "piket_reminder",
         recipientUserId: userId,
-        type: "piket",
-        title,
-        body
+        referenceKey,
+        scheduleSlot: slotKey,
+        notification: { type: "piket", title, body },
+        payload: { scheduleDate: dateStr, isToday }
       });
 
-      if (notif?.sent) {
-        await recordNotificationDispatch({
-          eventId: "piket_reminder",
-          recipientUserId: userId,
-          referenceKey,
-          scheduleSlot: slotKey,
-          notificationId: notif.id,
-          payload: { scheduleDate: dateStr, isToday }
-        });
+      if (notif.sent) {
         created.push(notif.id);
       }
     }
@@ -142,14 +126,6 @@ async function checkPicketRemindersForStudent({ userId, studentId, studentName, 
       for (const item of candidates) {
         const slotKey = item.isToday ? `piket_h0_${todayIso}` : `piket_h1_${todayIso}`;
         const referenceKey = `picket:${studentId}:${item.dateStr}`;
-        const alreadySent = await hasNotificationDispatch({
-          eventId: "piket_reminder",
-          recipientUserId: userId,
-          referenceKey,
-          scheduleSlot: slotKey
-        });
-        if (alreadySent) continue;
-
         const dayName = INDONESIAN_DAY_NAMES[getDayOfWeekFromIso(item.dateStr)] || "";
         const title = item.isToday
           ? `🧹 Jadwal Piket Lab Hari Ini (${dayName}, ${formatDateId(item.dateStr)})`
@@ -158,22 +134,16 @@ async function checkPicketRemindersForStudent({ userId, studentId, studentName, 
           ? `Halo ${studentName}, hari ini adalah jadwal rutin piket lab Anda (${dayName}). Jangan lupa laksanakan piket dan unggah dokumentasinya.`
           : `Halo ${studentName}, besok (${dayName}, ${formatDateId(item.dateStr)}) adalah jadwal rutin piket lab Anda.`;
 
-        const notif = await createNotification({
+        const notif = await dispatchNotificationOnce({
+          eventId: "piket_reminder",
           recipientUserId: userId,
-          type: "piket",
-          title,
-          body
+          referenceKey,
+          scheduleSlot: slotKey,
+          notification: { type: "piket", title, body },
+          payload: { scheduleDate: item.dateStr, isToday: item.isToday }
         });
 
-        if (notif?.sent) {
-          await recordNotificationDispatch({
-            eventId: "piket_reminder",
-            recipientUserId: userId,
-            referenceKey,
-            scheduleSlot: slotKey,
-            notificationId: notif.id,
-            payload: { scheduleDate: item.dateStr, isToday: item.isToday }
-          });
+        if (notif.sent) {
           created.push(notif.id);
         }
       }
@@ -237,15 +207,6 @@ async function checkTaskDeadlineRemindersForStudent({ userId, studentName, today
       const referenceKey = `task_deadline:${task.id}:${deadlineStr}`;
       const slotKey = `remind_on_${todayIso}`;
 
-      const alreadySent = await hasNotificationDispatch({
-        eventId: "task_deadline_reminder",
-        recipientUserId: userId,
-        referenceKey,
-        scheduleSlot: slotKey
-      });
-
-      if (alreadySent) continue;
-
       const isOverdue = deadlineStr < todayIso;
       const isDueToday = deadlineStr === todayIso;
       const taskCode = task.task_key ? `[${task.task_key}] ` : "";
@@ -264,27 +225,21 @@ async function checkTaskDeadlineRemindersForStudent({ userId, studentName, today
         body = `Halo ${studentName}, tugas "${task.title}" pada riset "${task.project_name}" memiliki deadline pada ${formatDateId(deadlineStr)} (Status saat ini: ${task.status}).`;
       }
 
-      const notif = await createNotification({
+      const notif = await dispatchNotificationOnce({
+        eventId: "task_deadline_reminder",
         recipientUserId: userId,
-        type: "deadline",
-        title,
-        body
+        referenceKey,
+        scheduleSlot: slotKey,
+        notification: { type: "deadline", title, body },
+        payload: {
+          taskId: task.id,
+          projectId: task.project_id,
+          deadline: deadlineStr,
+          status: task.status
+        }
       });
 
-      if (notif?.sent) {
-        await recordNotificationDispatch({
-          eventId: "task_deadline_reminder",
-          recipientUserId: userId,
-          referenceKey,
-          scheduleSlot: slotKey,
-          notificationId: notif.id,
-          payload: {
-            taskId: task.id,
-            projectId: task.project_id,
-            deadline: deadlineStr,
-            status: task.status
-          }
-        });
+      if (notif.sent) {
         created.push(notif.id);
       }
     }
@@ -431,63 +386,47 @@ async function checkCheckoutRemindersForActiveStudents({ userId = null } = {}) {
       if (targetSessionMinutes > 0 && remainingMinutes <= 10) {
         const referenceKey = `checkout_10m:${row.attendance_id}`;
         const slotKey = "target_10m";
+        const targetTimestamp = new Date(checkInDate.getTime() + targetSessionMinutes * 60 * 1000);
+        const targetTimeWib = formatJakartaTimeHm(targetTimestamp);
+        const minsLeft = Math.max(1, Math.ceil(remainingMinutes));
 
-        const alreadySent = await hasNotificationDispatch({
+        let title;
+        let body;
+
+        if (isMagang) {
+          if (remainingMinutes > 0) {
+            title = `⏰ ${minsLeft} Menit Lagi Jam Magang Terpenuhi — Jangan Lupa Check-Out!`;
+            body = `Halo ${studentName}, sekitar ${minsLeft} menit lagi (pukul ${targetTimeWib} WIB) durasi absensi magang Anda mencapai ${targetLabelHours} jam. Pastikan logbook hari ini sudah diisi dan jangan lupa melakukan Check-Out!`;
+          } else {
+            title = `✅ Jam Magang (${targetLabelHours} Jam) Terpenuhi — Jangan Lupa Check-Out!`;
+            body = `Halo ${studentName}, durasi absensi magang Anda hari ini telah memenuhi target ${targetLabelHours} jam. Pastikan logbook sudah diisi dan segera lakukan Check-Out!`;
+          }
+        } else {
+          if (remainingMinutes > 0) {
+            title = `⏰ ${minsLeft} Menit Lagi Jam Riset Terpenuhi — Jangan Lupa Check-Out!`;
+            body = `Halo ${studentName}, sekitar ${minsLeft} menit lagi (pukul ${targetTimeWib} WIB) target jam kehadiran riset Anda (${targetLabelHours} jam/minggu) akan terpenuhi. Pastikan logbook hari ini sudah diisi dan jangan lupa melakukan Check-Out!`;
+          } else {
+            title = `✅ Target Jam Riset (${targetLabelHours} Jam) Terpenuhi — Jangan Lupa Check-Out!`;
+            body = `Halo ${studentName}, target jam kehadiran riset Anda (${targetLabelHours} jam/minggu) sudah terpenuhi. Pastikan logbook hari ini sudah diisi dan segera lakukan Check-Out!`;
+          }
+        }
+
+        const notif = await dispatchNotificationOnce({
           eventId: "checkout_reminder_10m",
           recipientUserId: row.user_id,
           referenceKey,
-          scheduleSlot: slotKey
+          scheduleSlot: slotKey,
+          notification: { type: "absensi", title, body },
+          payload: {
+            attendanceId: row.attendance_id,
+            studentType,
+            elapsedMinutes: Math.round(elapsedMinutes),
+            targetSessionMinutes: Math.round(targetSessionMinutes)
+          }
         });
 
-        if (!alreadySent) {
-          const targetTimestamp = new Date(checkInDate.getTime() + targetSessionMinutes * 60 * 1000);
-          const targetTimeWib = formatJakartaTimeHm(targetTimestamp);
-          const minsLeft = Math.max(1, Math.ceil(remainingMinutes));
-
-          let title;
-          let body;
-
-          if (isMagang) {
-            if (remainingMinutes > 0) {
-              title = `⏰ ${minsLeft} Menit Lagi Jam Magang Terpenuhi — Jangan Lupa Check-Out!`;
-              body = `Halo ${studentName}, sekitar ${minsLeft} menit lagi (pukul ${targetTimeWib} WIB) durasi absensi magang Anda mencapai ${targetLabelHours} jam. Pastikan logbook hari ini sudah diisi dan jangan lupa melakukan Check-Out!`;
-            } else {
-              title = `✅ Jam Magang (${targetLabelHours} Jam) Terpenuhi — Jangan Lupa Check-Out!`;
-              body = `Halo ${studentName}, durasi absensi magang Anda hari ini telah memenuhi target ${targetLabelHours} jam. Pastikan logbook sudah diisi dan segera lakukan Check-Out!`;
-            }
-          } else {
-            if (remainingMinutes > 0) {
-              title = `⏰ ${minsLeft} Menit Lagi Jam Riset Terpenuhi — Jangan Lupa Check-Out!`;
-              body = `Halo ${studentName}, sekitar ${minsLeft} menit lagi (pukul ${targetTimeWib} WIB) target jam kehadiran riset Anda (${targetLabelHours} jam/minggu) akan terpenuhi. Pastikan logbook hari ini sudah diisi dan jangan lupa melakukan Check-Out!`;
-            } else {
-              title = `✅ Target Jam Riset (${targetLabelHours} Jam) Terpenuhi — Jangan Lupa Check-Out!`;
-              body = `Halo ${studentName}, target jam kehadiran riset Anda (${targetLabelHours} jam/minggu) sudah terpenuhi. Pastikan logbook hari ini sudah diisi dan segera lakukan Check-Out!`;
-            }
-          }
-
-          const notif = await createNotification({
-            recipientUserId: row.user_id,
-            type: "absensi",
-            title,
-            body
-          });
-
-          if (notif?.sent) {
-            await recordNotificationDispatch({
-              eventId: "checkout_reminder_10m",
-              recipientUserId: row.user_id,
-              referenceKey,
-              scheduleSlot: slotKey,
-              notificationId: notif.id,
-              payload: {
-                attendanceId: row.attendance_id,
-                studentType,
-                elapsedMinutes: Math.round(elapsedMinutes),
-                targetSessionMinutes: Math.round(targetSessionMinutes)
-              }
-            });
-            created.push(notif.id);
-          }
+        if (notif.sent) {
+          created.push(notif.id);
         }
       }
 
@@ -500,37 +439,26 @@ async function checkCheckoutRemindersForActiveStudents({ userId = null } = {}) {
       ) {
         const referenceKey = `checkout_cutoff:${row.attendance_id}`;
         const slotKey = "cutoff_10m";
+        const minsToCutoff = Math.max(1, cutoffMinutesOfDay - nowMinutesOfDay);
 
-        const alreadySentCutoff = await hasNotificationDispatch({
+        const notif = await dispatchNotificationOnce({
           eventId: "checkout_reminder_10m",
           recipientUserId: row.user_id,
           referenceKey,
-          scheduleSlot: slotKey
-        });
-
-        if (!alreadySentCutoff) {
-          const minsToCutoff = Math.max(1, cutoffMinutesOfDay - nowMinutesOfDay);
-          const notif = await createNotification({
-            recipientUserId: row.user_id,
+          scheduleSlot: slotKey,
+          notification: {
             type: "absensi",
             title: `⚠️ ${minsToCutoff} Menit Sebelum Batas Akhir Check-Out (${autoCheckoutTime} WIB)!`,
             body: `Halo ${studentName}, Anda belum melakukan Check-Out hari ini. Segera isi logbook dan lakukan Check-Out sebelum absensi ditutup otomatis pada pukul ${autoCheckoutTime} WIB.`
-          });
-
-          if (notif?.sent) {
-            await recordNotificationDispatch({
-              eventId: "checkout_reminder_10m",
-              recipientUserId: row.user_id,
-              referenceKey,
-              scheduleSlot: slotKey,
-              notificationId: notif.id,
-              payload: {
-                attendanceId: row.attendance_id,
-                autoCheckoutTime
-              }
-            });
-            created.push(notif.id);
+          },
+          payload: {
+            attendanceId: row.attendance_id,
+            autoCheckoutTime
           }
+        });
+
+        if (notif.sent) {
+          created.push(notif.id);
         }
       }
     }
@@ -608,15 +536,6 @@ async function checkMagangMorningCheckinReminders({ userId = null } = {}) {
 
     for (const row of missingCheckinRes.rows) {
       const referenceKey = `magang_checkin:${row.student_id}:${todayIso}`;
-      const alreadySent = await hasNotificationDispatch({
-        eventId: "magang_checkin_reminder",
-        recipientUserId: row.user_id,
-        referenceKey,
-        scheduleSlot: slotKey
-      });
-
-      if (alreadySent) continue;
-
       const studentName = row.student_name || "Mahasiswa";
       const title = isUrgent10Min
         ? `⚠️ ${minsLeftToTen} Menit Lagi Batas Check-In Magang (10:00 WIB)!`
@@ -625,26 +544,20 @@ async function checkMagangMorningCheckinReminders({ userId = null } = {}) {
         ? `Halo ${studentName}, Anda belum melakukan Check-In hari ini! Wajib Check-In sebelum pukul 10:00 WIB (${minsLeftToTen} menit lagi) agar tidak tercatat Tidak Hadir dan akun tidak terkunci otomatis.`
         : `Halo ${studentName}, Anda belum melakukan Check-In absensi magang hari ini. Pastikan melakukan Check-In sebelum pukul 10:00 WIB di menu Absensi.`;
 
-      const notif = await createNotification({
+      const notif = await dispatchNotificationOnce({
+        eventId: "magang_checkin_reminder",
         recipientUserId: row.user_id,
-        type: "absensi",
-        title,
-        body
+        referenceKey,
+        scheduleSlot: slotKey,
+        notification: { type: "absensi", title, body },
+        payload: {
+          studentId: row.student_id,
+          date: todayIso,
+          slot: slotKey
+        }
       });
 
-      if (notif?.sent) {
-        await recordNotificationDispatch({
-          eventId: "magang_checkin_reminder",
-          recipientUserId: row.user_id,
-          referenceKey,
-          scheduleSlot: slotKey,
-          notificationId: notif.id,
-          payload: {
-            studentId: row.student_id,
-            date: todayIso,
-            slot: slotKey
-          }
-        });
+      if (notif.sent) {
         created.push(notif.id);
       }
     }
@@ -663,6 +576,11 @@ async function syncStudentAutoReminders({ userId, role, forceCheck = false }) {
     return { checked: false, createdCount: 0 };
   }
 
+  const inflight = inflightSyncByUserMap.get(normalizedUserId);
+  if (inflight) {
+    return inflight;
+  }
+
   const nowMs = Date.now();
   const lastChecked = lastCheckedByUserMap.get(normalizedUserId) || 0;
   if (!forceCheck && nowMs - lastChecked < CHECK_THROTTLE_MS) {
@@ -670,68 +588,76 @@ async function syncStudentAutoReminders({ userId, role, forceCheck = false }) {
   }
   lastCheckedByUserMap.set(normalizedUserId, nowMs);
 
-  try {
-    const studentRes = await query(
-      `
-      SELECT s.id AS student_id, COALESCE(u.name, s.name, 'Mahasiswa') AS student_name, s.status
-      FROM students s
-      LEFT JOIN users u ON u.id = s.user_id
-      WHERE s.user_id = $1
-      LIMIT 1
-      `,
-      [normalizedUserId]
-    );
+  const syncPromise = (async () => {
+    try {
+      const studentRes = await query(
+        `
+        SELECT s.id AS student_id, COALESCE(u.name, s.name, 'Mahasiswa') AS student_name, s.status
+        FROM students s
+        LEFT JOIN users u ON u.id = s.user_id
+        WHERE s.user_id = $1
+        LIMIT 1
+        `,
+        [normalizedUserId]
+      );
 
-    if (studentRes.rowCount === 0) {
-      return { checked: true, createdCount: 0 };
+      if (studentRes.rowCount === 0) {
+        return { checked: true, createdCount: 0 };
+      }
+
+      const student = studentRes.rows[0];
+      const studentStatus = String(student.status || "Aktif").toLowerCase();
+      if (studentStatus === "lulus" || studentStatus === "nonaktif" || studentStatus === "alumni") {
+        return { checked: true, createdCount: 0 };
+      }
+
+      const todayIso = getJakartaDateIso();
+      const tomorrowIso = addIsoDays(todayIso, 1);
+
+      const [picketCreated, deadlineCreated, checkoutCreated, checkinCreated] = await Promise.all([
+        checkPicketRemindersForStudent({
+          userId: normalizedUserId,
+          studentId: student.student_id,
+          studentName: student.student_name,
+          todayIso,
+          tomorrowIso
+        }),
+        checkTaskDeadlineRemindersForStudent({
+          userId: normalizedUserId,
+          studentName: student.student_name,
+          todayIso
+        }),
+        checkCheckoutRemindersForActiveStudents({
+          userId: normalizedUserId
+        }),
+        checkMagangMorningCheckinReminders({
+          userId: normalizedUserId
+        })
+      ]);
+
+      return {
+        checked: true,
+        createdCount:
+          picketCreated.length +
+          deadlineCreated.length +
+          checkoutCreated.length +
+          checkinCreated.length,
+        picketCreated,
+        deadlineCreated,
+        checkoutCreated,
+        checkinCreated
+      };
+    } catch (_err) {
+      return { checked: false, createdCount: 0 };
+    } finally {
+      if (inflightSyncByUserMap.get(normalizedUserId) === syncPromise) {
+        inflightSyncByUserMap.delete(normalizedUserId);
+      }
     }
+  })();
 
-    const student = studentRes.rows[0];
-    const studentStatus = String(student.status || "Aktif").toLowerCase();
-    if (studentStatus === "lulus" || studentStatus === "nonaktif" || studentStatus === "alumni") {
-      return { checked: true, createdCount: 0 };
-    }
-
-    const todayIso = getJakartaDateIso();
-    const tomorrowIso = addIsoDays(todayIso, 1);
-
-    const picketCreated = await checkPicketRemindersForStudent({
-      userId: normalizedUserId,
-      studentId: student.student_id,
-      studentName: student.student_name,
-      todayIso,
-      tomorrowIso
-    });
-
-    const deadlineCreated = await checkTaskDeadlineRemindersForStudent({
-      userId: normalizedUserId,
-      studentName: student.student_name,
-      todayIso
-    });
-
-    const checkoutCreated = await checkCheckoutRemindersForActiveStudents({
-      userId: normalizedUserId
-    });
-
-    const checkinCreated = await checkMagangMorningCheckinReminders({
-      userId: normalizedUserId
-    });
-
-    return {
-      checked: true,
-      createdCount:
-        picketCreated.length +
-        deadlineCreated.length +
-        checkoutCreated.length +
-        checkinCreated.length,
-      picketCreated,
-      deadlineCreated,
-      checkoutCreated,
-      checkinCreated
-    };
-  } catch (_err) {
-    return { checked: false, createdCount: 0 };
-  }
+  inflightSyncByUserMap.set(normalizedUserId, syncPromise);
+  return syncPromise;
 }
 
 module.exports = {

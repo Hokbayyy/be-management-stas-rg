@@ -145,6 +145,23 @@ function getAttendanceRules(settings) {
   };
 }
 
+let ensureStudentWeeklyHoursColumnsPromise = null;
+
+async function ensureStudentWeeklyHoursColumns() {
+  if (!ensureStudentWeeklyHoursColumnsPromise) {
+    ensureStudentWeeklyHoursColumnsPromise = query(`
+      ALTER TABLE students
+      ADD COLUMN IF NOT EXISTS jam_minggu_ini NUMERIC(5,2) NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS jam_minggu_target NUMERIC(5,2) NOT NULL DEFAULT 6
+    `).catch((err) => {
+      ensureStudentWeeklyHoursColumnsPromise = null;
+      throw err;
+    });
+  }
+
+  return ensureStudentWeeklyHoursColumnsPromise;
+}
+
 async function ensureAttendanceColumns() {
   if (!ensureAttendanceColumnsPromise) {
     ensureAttendanceColumnsPromise = (async () => {
@@ -646,11 +663,7 @@ router.post(
     // Run migrations first so status constraint is up to date
     await ensureAttendanceColumns();
 
-    await query(`
-      ALTER TABLE students
-      ADD COLUMN IF NOT EXISTS jam_minggu_ini NUMERIC(5,2) NOT NULL DEFAULT 0,
-      ADD COLUMN IF NOT EXISTS jam_minggu_target NUMERIC(5,2) NOT NULL DEFAULT 6
-    `);
+    await ensureStudentWeeklyHoursColumns();
 
     const studentResult = await query(
       `
@@ -1506,11 +1519,7 @@ router.get(
       return res.status(404).json({ message: "Mahasiswa tidak ditemukan." });
     }
 
-    await query(`
-      ALTER TABLE students
-      ADD COLUMN IF NOT EXISTS jam_minggu_ini NUMERIC(5,2) NOT NULL DEFAULT 0,
-      ADD COLUMN IF NOT EXISTS jam_minggu_target NUMERIC(5,2) NOT NULL DEFAULT 6
-    `);
+    await ensureStudentWeeklyHoursColumns();
 
     const studentResult = await query(
       `
