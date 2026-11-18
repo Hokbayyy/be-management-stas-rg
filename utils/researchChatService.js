@@ -33,8 +33,21 @@ async function ensureResearchChatTables(clientOrPool = pool) {
           sender_peran TEXT,
           message TEXT NOT NULL,
           mqtt_qos INTEGER NOT NULL DEFAULT 1,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          edited_at TIMESTAMPTZ,
+          deleted_at TIMESTAMPTZ,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
+        `
+      );
+
+      await runQuery(
+        clientOrPool,
+        `
+        ALTER TABLE research_chat_messages
+          ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ
         `
       );
 
@@ -43,6 +56,14 @@ async function ensureResearchChatTables(clientOrPool = pool) {
         `
         CREATE INDEX IF NOT EXISTS idx_research_chat_project_created
         ON research_chat_messages (project_id, created_at DESC)
+        `
+      );
+
+      await runQuery(
+        clientOrPool,
+        `
+        CREATE INDEX IF NOT EXISTS idx_research_chat_project_updated
+        ON research_chat_messages (project_id, updated_at DESC)
         `
       );
     })().catch((err) => {
@@ -183,6 +204,9 @@ async function verifyResearchChatAccess({ userId, role, projectId }) {
 }
 
 function mapChatMessageRow(row) {
+  const createdAt = row.created_at;
+  const editedAt = row.edited_at || null;
+  const deletedAt = row.deleted_at || null;
   return {
     id: row.id,
     projectId: row.project_id,
@@ -194,7 +218,10 @@ function mapChatMessageRow(row) {
     senderPhotoUrl: row.sender_photo_url || null,
     message: row.message,
     qos: Number(row.mqtt_qos ?? 1),
-    createdAt: row.created_at
+    createdAt,
+    editedAt,
+    deletedAt,
+    updatedAt: row.updated_at || deletedAt || editedAt || createdAt
   };
 }
 
@@ -236,13 +263,18 @@ async function listResearchChatHistory({ projectId, limit = 100, after = null })
   await ensureResearchChatTables();
   const boundedLimit = Math.min(Math.max(Number(limit) || 100, 1), 300);
   const params = [projectId];
-  let afterClause = "";
+  let filterClause = "AND m.deleted_at IS NULL";
+  let orderColumn = "m.created_at";
+  let outerOrderColumn = "recent.created_at";
 
   if (after) {
     const parsedDate = new Date(String(after));
     if (!Number.isNaN(parsedDate.getTime())) {
       params.push(parsedDate.toISOString());
-      afterClause = `AND m.created_at > $${params.length}`;
+      // Include newly edited/deleted rows after cursor so polling clients sync removals & edits
+      filterClause = `AND COALESCE(m.updated_at, m.deleted_at, m.edited_at, m.created_at) > $${params.length}`;
+      orderColumn = "COALESCE(m.updated_at, m.deleted_at, m.edited_at, m.created_at)";
+      outerOrderColumn = "COALESCE(recent.updated_at, recent.deleted_at, recent.edited_at, recent.created_at)";
     }
   }
 
@@ -263,15 +295,18 @@ async function listResearchChatHistory({ projectId, limit = 100, after = null })
         m.message,
         m.mqtt_qos,
         m.created_at,
+        m.edited_at,
+        m.deleted_at,
+        m.updated_at,
         u.photo_url AS sender_photo_url
       FROM research_chat_messages m
       LEFT JOIN users u ON u.id = m.sender_user_id
       WHERE m.project_id = $1
-      ${afterClause}
-      ORDER BY m.created_at DESC
+      ${filterClause}
+      ORDER BY ${orderColumn} DESC
       LIMIT $${params.length}
     ) recent
-    ORDER BY recent.created_at ASC
+    ORDER BY ${outerOrderColumn} ASC
     `,
     params
   );
@@ -283,6 +318,69 @@ async function listResearchChatHistory({ projectId, limit = 100, after = null })
     messages: result.rows.map(mapChatMessageRow),
     members
   };
+}
+
+function normalizeChatMessageText(message) {
+  const rawMessage = String(message ?? "");
+  if (!rawMessage.trim()) {
+    const err = new Error("Pesan tidak boleh kosong.");
+    err.statusCode = 400;
+    throw err;
+  }
+  // Keep leading indentation on multi-line code snippets while trimming blank wrapper lines
+  return rawMessage.includes("\n")
+    ? rawMessage.replace(/^(?:[ \t]*\r?\n)+|[ \t\r\n]+$/g, "")
+    : rawMessage.trim();
+}
+
+function emitResearchChatPacket({ topic, qos = 1, action = "created", messageDto }) {
+  const mqttPacket = {
+    packetType: "PUBLISH",
+    protocol: "MQTT/3.1.1",
+    action,
+    topic,
+    qos,
+    retain: false,
+    packetId: crypto.randomInt(1, 65535),
+    timestamp: new Date().toISOString(),
+    payload: messageDto
+  };
+  mqttBrokerEvents.emit(`topic:${topic}`, mqttPacket);
+  return mqttPacket;
+}
+
+async function verifyAccessAndLoadMessage({ projectId, messageId, userId, role }) {
+  await ensureResearchChatTables();
+
+  const access = await verifyResearchChatAccess({
+    userId,
+    role,
+    projectId
+  });
+  if (!access.allowed) {
+    const err = new Error(access.reason || "Akses ditolak.");
+    err.statusCode = access.notFound ? 404 : 403;
+    throw err;
+  }
+
+  const existingResult = await query(
+    `
+    SELECT m.*, u.photo_url AS sender_photo_url
+    FROM research_chat_messages m
+    LEFT JOIN users u ON u.id = m.sender_user_id
+    WHERE m.id = $1 AND m.project_id = $2
+    LIMIT 1
+    `,
+    [messageId, projectId]
+  );
+
+  if (existingResult.rowCount === 0 || existingResult.rows[0].deleted_at) {
+    const err = new Error("Pesan chat tidak ditemukan atau sudah dihapus.");
+    err.statusCode = 404;
+    throw err;
+  }
+
+  return { access, existing: existingResult.rows[0] };
 }
 
 async function publishResearchChatMessage({
@@ -306,19 +404,7 @@ async function publishResearchChatMessage({
     throw err;
   }
 
-  const trimmedMessage = String(message || "").trim();
-  if (!trimmedMessage) {
-    const err = new Error("Pesan tidak boleh kosong.");
-    err.statusCode = 400;
-    throw err;
-  }
-
-  if (trimmedMessage.length > 2000) {
-    const err = new Error("Pesan maksimal 2000 karakter.");
-    err.statusCode = 400;
-    throw err;
-  }
-
+  const normalizedMessage = normalizeChatMessageText(message);
   const normalizedQos = [0, 1, 2].includes(Number(qos)) ? Number(qos) : 1;
   const topic = getProjectMqttTopic(projectId);
   const messageId = `MSG-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
@@ -339,7 +425,7 @@ async function publishResearchChatMessage({
       access.senderName,
       access.senderRole,
       access.senderPeran,
-      trimmedMessage,
+      normalizedMessage,
       normalizedQos
     ]
   );
@@ -349,26 +435,19 @@ async function publishResearchChatMessage({
     sender_photo_url: access.user?.photo_url || null
   };
   const messageDto = mapChatMessageRow(savedRow);
-
-  const mqttPacket = {
-    packetType: "PUBLISH",
-    protocol: "MQTT/3.1.1",
+  const mqttPacket = emitResearchChatPacket({
     topic,
     qos: normalizedQos,
-    retain: false,
-    packetId: crypto.randomInt(1, 65535),
-    timestamp: new Date().toISOString(),
-    payload: messageDto
-  };
-
-  mqttBrokerEvents.emit(`topic:${topic}`, mqttPacket);
+    action: "created",
+    messageDto
+  });
 
   // Dispatch push / in-app notifications asynchronously to other active project members
   setImmediate(async () => {
     try {
       const members = await listProjectChatMembers(projectId);
       const projectLabel = access.project.short_title || access.project.title || "Riset";
-      const preview = trimmedMessage.length > 110 ? `${trimmedMessage.slice(0, 107)}...` : trimmedMessage;
+      const preview = normalizedMessage.length > 110 ? `${normalizedMessage.slice(0, 107)}...` : normalizedMessage;
 
       for (const member of members) {
         if (!member.userId || member.userId === senderUserId) continue;
@@ -391,6 +470,123 @@ async function publishResearchChatMessage({
   };
 }
 
+async function editResearchChatMessage({
+  projectId,
+  messageId,
+  requesterUserId,
+  requesterRole,
+  message
+}) {
+  const { existing } = await verifyAccessAndLoadMessage({
+    projectId,
+    messageId,
+    userId: requesterUserId,
+    role: requesterRole
+  });
+
+  const normalizedRequesterId = String(requesterUserId || "").trim();
+  if (String(existing.sender_user_id || "").trim() !== normalizedRequesterId) {
+    const err = new Error("Anda hanya dapat mengedit pesan Anda sendiri.");
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const normalizedMessage = normalizeChatMessageText(message);
+  const updateResult = await query(
+    `
+    UPDATE research_chat_messages
+    SET message = $1,
+        edited_at = NOW(),
+        updated_at = NOW()
+    WHERE id = $2 AND project_id = $3 AND deleted_at IS NULL
+    RETURNING *
+    `,
+    [normalizedMessage, messageId, projectId]
+  );
+
+  if (updateResult.rowCount === 0) {
+    const err = new Error("Pesan chat tidak ditemukan atau sudah dihapus.");
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const savedRow = {
+    ...updateResult.rows[0],
+    sender_photo_url: existing.sender_photo_url || null
+  };
+  const messageDto = mapChatMessageRow(savedRow);
+  const mqttPacket = emitResearchChatPacket({
+    topic: messageDto.topic || getProjectMqttTopic(projectId),
+    qos: messageDto.qos,
+    action: "updated",
+    messageDto
+  });
+
+  return {
+    packet: mqttPacket,
+    message: messageDto
+  };
+}
+
+async function deleteResearchChatMessage({
+  projectId,
+  messageId,
+  requesterUserId,
+  requesterRole
+}) {
+  const { existing } = await verifyAccessAndLoadMessage({
+    projectId,
+    messageId,
+    userId: requesterUserId,
+    role: requesterRole
+  });
+
+  const normalizedRequesterId = String(requesterUserId || "").trim();
+  const normalizedRole = String(requesterRole || "").trim().toLowerCase();
+  const isOperator = normalizedRole === "operator" || normalizedRole === "admin";
+  if (String(existing.sender_user_id || "").trim() !== normalizedRequesterId && !isOperator) {
+    const err = new Error("Anda tidak memiliki izin untuk menghapus pesan ini.");
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const deleteResult = await query(
+    `
+    UPDATE research_chat_messages
+    SET message = '',
+        deleted_at = NOW(),
+        updated_at = NOW()
+    WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+    RETURNING *
+    `,
+    [messageId, projectId]
+  );
+
+  if (deleteResult.rowCount === 0) {
+    const err = new Error("Pesan chat tidak ditemukan atau sudah dihapus.");
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const savedRow = {
+    ...deleteResult.rows[0],
+    sender_photo_url: existing.sender_photo_url || null
+  };
+  const messageDto = mapChatMessageRow(savedRow);
+  const mqttPacket = emitResearchChatPacket({
+    topic: messageDto.topic || getProjectMqttTopic(projectId),
+    qos: messageDto.qos,
+    action: "deleted",
+    messageDto
+  });
+
+  return {
+    packet: mqttPacket,
+    message: messageDto,
+    deletedId: messageDto.id
+  };
+}
+
 function subscribeProjectMqttTopic(projectId, listener) {
   const topic = getProjectMqttTopic(projectId);
   const eventKey = `topic:${topic}`;
@@ -401,6 +597,8 @@ function subscribeProjectMqttTopic(projectId, listener) {
 }
 
 module.exports = {
+  deleteResearchChatMessage,
+  editResearchChatMessage,
   ensureResearchChatTables,
   getProjectMqttTopic,
   listProjectChatMembers,

@@ -17,6 +17,8 @@ const {
 } = require("../../utils/researchBoardStore");
 const { createNotification } = require("../../utils/notificationService");
 const {
+  deleteResearchChatMessage,
+  editResearchChatMessage,
   ensureResearchChatTables,
   getProjectMqttTopic,
   listResearchChatHistory,
@@ -4526,6 +4528,46 @@ router.post(
     });
 
     res.status(201).json(published);
+  })
+);
+
+router.patch(
+  "/:id/chat/:messageId",
+  asyncHandler(async (req, res) => {
+    const projectId = requireSafeId(req.params.id, "projectId");
+    const messageId = requireSafeId(req.params.messageId, "messageId");
+    const userId = resolveRequesterUserId(req);
+    const role = extractRole(req);
+    const { message } = req.body || {};
+
+    const updated = await editResearchChatMessage({
+      projectId,
+      messageId,
+      requesterUserId: userId,
+      requesterRole: role,
+      message
+    });
+
+    res.json(updated);
+  })
+);
+
+router.delete(
+  "/:id/chat/:messageId",
+  asyncHandler(async (req, res) => {
+    const projectId = requireSafeId(req.params.id, "projectId");
+    const messageId = requireSafeId(req.params.messageId, "messageId");
+    const userId = resolveRequesterUserId(req);
+    const role = extractRole(req);
+
+    const deleted = await deleteResearchChatMessage({
+      projectId,
+      messageId,
+      requesterUserId: userId,
+      requesterRole: role
+    });
+
+    res.json(deleted);
   })
 );
 
