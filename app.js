@@ -182,7 +182,7 @@ app.use(async function (req, res, next) {
         }
       } else {
         var activeUserResult = await query(
-          "SELECT id, is_active FROM users WHERE id = $1 LIMIT 1",
+          "SELECT id, role, name, is_active FROM users WHERE id = $1 LIMIT 1",
           [decoded.id]
         );
 
@@ -202,10 +202,11 @@ app.use(async function (req, res, next) {
           });
         }
 
+        var activeCookieUser = activeUserResult.rows[0];
         req.authUser = {
-          id: decoded.id,
-          role: decoded.role,
-          name: decoded.name
+          id: activeCookieUser.id,
+          role: activeCookieUser.role,
+          name: activeCookieUser.name || decoded.name
         };
         req.authSessionId = decoded.jti || null;
 
@@ -253,7 +254,7 @@ app.use(async function (req, res, next) {
       }
 
       var activeHeaderUserResult = await query(
-        "SELECT id, is_active FROM users WHERE id = $1 LIMIT 1",
+        "SELECT id, role, name, is_active FROM users WHERE id = $1 LIMIT 1",
         [decodedHeader.id]
       );
 
@@ -264,10 +265,11 @@ app.use(async function (req, res, next) {
         });
       }
 
+      var activeHeaderUser = activeHeaderUserResult.rows[0];
       req.authUser = {
-        id: decodedHeader.id,
-        role: decodedHeader.role,
-        name: decodedHeader.name
+        id: activeHeaderUser.id,
+        role: activeHeaderUser.role,
+        name: activeHeaderUser.name || decodedHeader.name
       };
       req.authSessionId = decodedHeader.jti || null;
 

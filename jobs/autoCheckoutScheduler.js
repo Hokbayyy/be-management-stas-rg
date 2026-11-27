@@ -39,9 +39,11 @@ function getJakartaNowParts(date = new Date()) {
     return acc;
   }, {});
 
+  const hour = parts.hour === "24" ? "00" : parts.hour;
+
   return {
     date: `${parts.year}-${parts.month}-${parts.day}`,
-    time: `${parts.hour}:${parts.minute}`
+    time: `${hour}:${parts.minute}`
   };
 }
 
@@ -143,74 +145,129 @@ async function notifyAutoCheckout({ rows, scheduleSlot }) {
   return { operatorNotifications, studentNotifications };
 }
 
-async function processAutoCheckout({ targetDate, checkoutTime }) {
+async function processAutoCheckout({
+  targetDate,
+  checkoutTime,
+  performAutoCheckout = true,
+  isPastDate = false
+}) {
   await ensureAttendanceAutoCheckoutColumns();
 
   const settings = await getSettingsAsync();
   const nonWorkingDay = findNonWorkingDayForDate(settings, targetDate);
   const shouldCreateAttendanceLocks = !nonWorkingDay;
 
-  const result = await query(
-    `
-    WITH updated AS (
-      UPDATE attendance_records ar
-      SET check_out_at = ($1::date + $2::time) AT TIME ZONE 'Asia/Jakarta',
-          check_out_lat = NULL,
-          check_out_lng = NULL,
-          check_out_accuracy_meters = NULL,
-          checkout_source = 'SYSTEM_AUTO',
-          auto_checkout = TRUE,
-          auto_checkout_reason = $3,
-          updated_at = NOW()
-      WHERE ar.attendance_date = $1::date
-        AND ar.status IN ('Hadir', 'WFH', 'Tugas Luar')
-        AND ar.check_in_at IS NOT NULL
-        AND ar.check_in_at <= (($1::date + $2::time) AT TIME ZONE 'Asia/Jakarta')
-        AND ar.check_out_at IS NULL
-      RETURNING ar.id, ar.student_id, ar.attendance_date, ar.status, ar.check_out_at
-    ),
-    affected AS (
-      SELECT id, student_id, attendance_date, status, check_out_at, TRUE AS just_updated
-      FROM updated
-      UNION
-      SELECT ar.id, ar.student_id, ar.attendance_date, ar.status, ar.check_out_at, FALSE AS just_updated
-      FROM attendance_records ar
-      WHERE ar.attendance_date = $1::date
-        AND ar.status IN ('Hadir', 'WFH', 'Tugas Luar')
-        AND (
-          ar.auto_checkout = TRUE
-          OR ar.auto_checkout_reason = $3
+  const result = performAutoCheckout
+    ? await query(
+        `
+        WITH updated AS (
+          UPDATE attendance_records ar
+          SET check_out_at = GREATEST(ar.check_in_at, ($1::date + $2::time) AT TIME ZONE 'Asia/Jakarta'),
+              check_out_lat = NULL,
+              check_out_lng = NULL,
+              check_out_accuracy_meters = NULL,
+              checkout_source = 'SYSTEM_AUTO',
+              auto_checkout = TRUE,
+              auto_checkout_reason = $3,
+              updated_at = NOW()
+          WHERE ar.attendance_date = $1::date
+            AND ar.status IN ('Hadir', 'WFH', 'Tugas Luar')
+            AND ar.check_in_at IS NOT NULL
+            AND ($4::boolean = TRUE OR ar.check_in_at <= (($1::date + $2::time) AT TIME ZONE 'Asia/Jakarta'))
+            AND ar.check_out_at IS NULL
+          RETURNING ar.id, ar.student_id, ar.attendance_date, ar.status, ar.check_out_at
+        ),
+        affected AS (
+          SELECT id, student_id, attendance_date, status, check_out_at, TRUE AS just_updated
+          FROM updated
+          UNION
+          SELECT ar.id, ar.student_id, ar.attendance_date, ar.status, ar.check_out_at, FALSE AS just_updated
+          FROM attendance_records ar
+          WHERE ar.attendance_date = $1::date
+            AND ar.status IN ('Hadir', 'WFH', 'Tugas Luar')
+            AND ar.check_in_at IS NOT NULL
+            AND (
+              ar.auto_checkout = TRUE
+              OR ar.checkout_source = 'SYSTEM_AUTO'
+              OR ar.auto_checkout_reason = $3
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM updated u WHERE u.id = ar.id
+            )
         )
-    )
-    SELECT affected.id,
-           affected.student_id,
-           TO_CHAR(affected.attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
-           affected.status,
-           affected.check_out_at,
-           affected.just_updated,
-           s.user_id AS recipient_user_id,
-           s.tipe AS student_type,
-           s.nim,
-           u.name AS student_name,
-           EXISTS (
-             SELECT 1
-             FROM leave_requests lr
-             WHERE lr.student_id = affected.student_id
-               AND lr.status = 'Disetujui'
-               AND affected.attendance_date BETWEEN lr.periode_start AND lr.periode_end
-           ) AS has_approved_leave
-    FROM affected
-    JOIN students s ON s.id = affected.student_id
-    JOIN users u ON u.id = s.user_id
-    WHERE s.status = 'Aktif'
-      AND u.is_active = TRUE
-    `,
-    [targetDate, checkoutTime, AUTO_REASON]
-  );
+        SELECT affected.id,
+               affected.student_id,
+               TO_CHAR(affected.attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
+               affected.status,
+               affected.check_out_at,
+               affected.just_updated,
+               s.user_id AS recipient_user_id,
+               s.tipe AS student_type,
+               s.nim,
+               u.name AS student_name,
+               EXISTS (
+                 SELECT 1
+                 FROM leave_requests lr
+                 WHERE lr.student_id = affected.student_id
+                   AND LOWER(BTRIM(lr.status)) = 'disetujui'
+                   AND LOWER(BTRIM(COALESCE(lr.jenis_pengajuan, 'cuti'))) NOT IN ('wfh', 'tugas_luar')
+                   AND affected.attendance_date BETWEEN lr.periode_start AND lr.periode_end
+               ) AS has_approved_leave
+        FROM affected
+        JOIN students s ON s.id = affected.student_id
+        JOIN users u ON u.id = s.user_id
+        WHERE s.status = 'Aktif'
+          AND u.is_active = TRUE
+        `,
+        [targetDate, checkoutTime, AUTO_REASON, isPastDate === true]
+      )
+    : await query(
+        `
+        SELECT ar.id,
+               ar.student_id,
+               TO_CHAR(ar.attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
+               ar.status,
+               ar.check_out_at,
+               FALSE AS just_updated,
+               s.user_id AS recipient_user_id,
+               s.tipe AS student_type,
+               s.nim,
+               u.name AS student_name,
+               EXISTS (
+                 SELECT 1
+                 FROM leave_requests lr
+                 WHERE lr.student_id = ar.student_id
+                   AND LOWER(BTRIM(lr.status)) = 'disetujui'
+                   AND LOWER(BTRIM(COALESCE(lr.jenis_pengajuan, 'cuti'))) NOT IN ('wfh', 'tugas_luar')
+                   AND ar.attendance_date BETWEEN lr.periode_start AND lr.periode_end
+               ) AS has_approved_leave
+        FROM attendance_records ar
+        JOIN students s ON s.id = ar.student_id
+        JOIN users u ON u.id = s.user_id
+        WHERE ar.attendance_date = $1::date
+          AND ar.status IN ('Hadir', 'WFH', 'Tugas Luar')
+          AND ar.check_in_at IS NOT NULL
+          AND ($4::boolean = TRUE OR ar.check_in_at <= (($1::date + $2::time) AT TIME ZONE 'Asia/Jakarta'))
+          AND (
+            ar.check_out_at IS NULL
+            OR ar.auto_checkout = TRUE
+            OR ar.checkout_source = 'SYSTEM_AUTO'
+            OR ar.auto_checkout_reason = $3
+          )
+          AND s.status = 'Aktif'
+          AND u.is_active = TRUE
+        `,
+        [targetDate, checkoutTime, AUTO_REASON, isPastDate === true]
+      );
 
   const missingCheckoutIds = shouldCreateAttendanceLocks
     ? result.rows
-        .filter((row) => row.status === "WFH" || (row.student_type === "Magang" && row.has_approved_leave !== true))
+        .filter(
+          (row) =>
+            row.status === "WFH" ||
+            row.status === "Tugas Luar" ||
+            row.has_approved_leave !== true
+        )
         .map((row) => row.student_id)
     : [];
   const accessLockIds = await createCheckoutMissing22Locks({
@@ -220,23 +277,23 @@ async function processAutoCheckout({ targetDate, checkoutTime }) {
 
   const missingWfhCheckin = shouldCreateAttendanceLocks
     ? await query(
-    `
-    SELECT DISTINCT lr.student_id
-    FROM leave_requests lr
-    JOIN students s ON s.id = lr.student_id
-    JOIN users u ON u.id = s.user_id
-    LEFT JOIN attendance_records ar
-      ON ar.student_id = lr.student_id
-     AND ar.attendance_date = $1::date
-    WHERE lr.status = 'Disetujui'
-      AND lr.jenis_pengajuan = 'wfh'
-      AND $1::date BETWEEN lr.periode_start AND lr.periode_end
-      AND s.status = 'Aktif'
-      AND u.is_active = TRUE
-      AND ar.check_in_at IS NULL
-    `,
-    [targetDate]
-  )
+        `
+        SELECT DISTINCT lr.student_id
+        FROM leave_requests lr
+        JOIN students s ON s.id = lr.student_id
+        JOIN users u ON u.id = s.user_id
+        LEFT JOIN attendance_records ar
+          ON ar.student_id = lr.student_id
+         AND ar.attendance_date = $1::date
+        WHERE LOWER(BTRIM(lr.status)) = 'disetujui'
+          AND LOWER(BTRIM(lr.jenis_pengajuan)) = 'wfh'
+          AND $1::date BETWEEN lr.periode_start AND lr.periode_end
+          AND s.status = 'Aktif'
+          AND u.is_active = TRUE
+          AND ar.check_in_at IS NULL
+        `,
+        [targetDate]
+      )
     : { rows: [] };
   const wfhCheckinMissingIds = missingWfhCheckin.rows.map((row) => row.student_id);
   const wfhCheckinMissingLockIds = await createWfhCheckinMissingLocks({
@@ -266,32 +323,53 @@ async function processAutoCheckout({ targetDate, checkoutTime }) {
   };
 }
 
-async function recoverMissedAutoCheckout({ today, checkoutTime }) {
+async function recoverMissedAutoCheckout({ today, checkoutTime, performAutoCheckout = true }) {
   await ensureAttendanceAutoCheckoutColumns();
 
   const missedDates = await query(
     `
     SELECT DISTINCT attendance_date::text AS attendance_date
     FROM (
-      SELECT attendance_date
-      FROM attendance_records
-      WHERE attendance_date < $1::date
-        AND status IN ('Hadir', 'WFH', 'Tugas Luar')
-        AND check_in_at IS NOT NULL
-        AND check_out_at IS NULL
+      SELECT ar.attendance_date
+      FROM attendance_records ar
+      JOIN students s ON s.id = ar.student_id
+      WHERE ar.attendance_date < $1::date
+        AND ar.status IN ('Hadir', 'WFH', 'Tugas Luar')
+        AND ar.check_in_at IS NOT NULL
+        AND ar.check_out_at IS NULL
+        AND (
+          $2::boolean = TRUE
+          OR (
+            s.status = 'Aktif'
+            AND NOT EXISTS (
+              SELECT 1 FROM student_access_locks sal
+              WHERE sal.student_id = ar.student_id
+                AND sal.lock_date = ar.attendance_date
+                AND sal.reason = 'CHECKOUT_MISSING_22'
+            )
+          )
+        )
 
       UNION
 
       SELECT wfh_day::date AS attendance_date
       FROM leave_requests lr
+      JOIN students s ON s.id = lr.student_id
       CROSS JOIN LATERAL generate_series(lr.periode_start, lr.periode_end, interval '1 day') AS wfh_day
       LEFT JOIN attendance_records ar
         ON ar.student_id = lr.student_id
        AND ar.attendance_date = wfh_day::date
-      WHERE lr.status = 'Disetujui'
-        AND lr.jenis_pengajuan = 'wfh'
+      WHERE LOWER(BTRIM(lr.status)) = 'disetujui'
+        AND LOWER(BTRIM(lr.jenis_pengajuan)) = 'wfh'
+        AND s.status = 'Aktif'
         AND wfh_day::date < $1::date
         AND ar.check_in_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM student_access_locks sal
+          WHERE sal.student_id = lr.student_id
+            AND sal.lock_date = wfh_day::date
+            AND sal.reason = 'WFH_CHECKIN_MISSING'
+        )
 
       UNION
 
@@ -299,28 +377,36 @@ async function recoverMissedAutoCheckout({ today, checkoutTime }) {
       FROM attendance_records ar
       JOIN students s ON s.id = ar.student_id
       WHERE ar.attendance_date < $1::date
+        AND s.status = 'Aktif'
         AND ar.status IN ('Hadir', 'WFH', 'Tugas Luar')
-        AND (ar.auto_checkout = TRUE OR ar.auto_checkout_reason = 'AUTO_CHECKOUT_22_00')
-        AND (ar.status = 'WFH' OR ar.status = 'Tugas Luar' OR s.tipe = 'Magang')
+        AND ar.check_in_at IS NOT NULL
+        AND (
+          ar.auto_checkout = TRUE
+          OR ar.checkout_source = 'SYSTEM_AUTO'
+          OR ar.auto_checkout_reason = 'AUTO_CHECKOUT_22_00'
+        )
         AND NOT EXISTS (
           SELECT 1 FROM student_access_locks sal
           WHERE sal.student_id = ar.student_id
             AND sal.lock_date = ar.attendance_date
             AND sal.reason = 'CHECKOUT_MISSING_22'
-            AND sal.active = TRUE
         )
     ) missed
     ORDER BY attendance_date ASC
     `,
-    [today]
+    [today, performAutoCheckout === true]
   );
 
   const results = [];
   for (const row of missedDates.rows) {
-    results.push(await processAutoCheckout({
-      targetDate: row.attendance_date,
-      checkoutTime
-    }));
+    results.push(
+      await processAutoCheckout({
+        targetDate: row.attendance_date,
+        checkoutTime,
+        performAutoCheckout,
+        isPastDate: true
+      })
+    );
   }
   return results;
 }
@@ -328,38 +414,47 @@ async function recoverMissedAutoCheckout({ today, checkoutTime }) {
 async function runAutoCheckoutCycle(now = new Date()) {
   const settings = await getSettingsAsync();
   const attendanceRules = settings?.attendanceRules || {};
-  const enabled = attendanceRules.autoCheckoutEnabled !== false;
+  const autoCheckoutEnabled = attendanceRules.autoCheckoutEnabled !== false;
   const checkoutTime = normalizeTimeValue(attendanceRules.autoCheckoutTime, "22:00");
   const nowParts = getJakartaNowParts(now);
   const checkoutReminders = await checkCheckoutRemindersForActiveStudents().catch(() => []);
   const checkinReminders = await checkMagangMorningCheckinReminders().catch(() => []);
 
-  if (!enabled) {
-    return { ran: false, reason: "disabled", now: nowParts };
-  }
-
   const recovery = await recoverMissedAutoCheckout({
     today: nowParts.date,
-    checkoutTime
+    checkoutTime,
+    performAutoCheckout: autoCheckoutEnabled
   });
 
   let currentDay = null;
   if (nowParts.time >= checkoutTime) {
     currentDay = await processAutoCheckout({
       targetDate: nowParts.date,
-      checkoutTime
+      checkoutTime,
+      performAutoCheckout: autoCheckoutEnabled,
+      isPastDate: false
     });
   }
 
   const processed = recovery.reduce((sum, item) => sum + item.processed, 0) + (currentDay?.processed || 0);
+  const locksCreated =
+    recovery.reduce(
+      (sum, item) =>
+        sum + (item.accessLocks?.ids?.length || 0) + (item.accessLocks?.wfhCheckinMissingIds?.length || 0),
+      0
+    ) +
+    (currentDay?.accessLocks?.ids?.length || 0) +
+    (currentDay?.accessLocks?.wfhCheckinMissingIds?.length || 0);
 
   return {
-    ran: processed > 0 || checkoutReminders.length > 0 || checkinReminders.length > 0,
+    ran: processed > 0 || locksCreated > 0 || checkoutReminders.length > 0 || checkinReminders.length > 0,
+    autoCheckoutEnabled,
     checkoutRemindersCount: checkoutReminders.length,
     checkinRemindersCount: checkinReminders.length,
     now: nowParts,
     checkoutTime,
     processed,
+    locksCreated,
     recovery,
     currentDay
   };

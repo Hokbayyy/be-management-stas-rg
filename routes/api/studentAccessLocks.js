@@ -25,32 +25,46 @@ router.get(
     }
 
     const userId = req.authUser?.id;
+    if (!userId) {
+      return res.status(401).json({ message: "Autentikasi diperlukan." });
+    }
+
     const settings = await getSettingsAsync();
     const accessLocksEnabled = areStudentAccessLocksEnabled(settings);
     const lock = await getActiveLockForStudent(userId);
     if (!lock) {
       return res.json({
+        id: null,
+        accessLocked: false,
         locked: false,
         active: false,
         status: "UNLOCKED",
         accessLocksEnabled,
         reason: null,
+        lock_reason: null,
         reasonLabel: null,
         reasonDetail: null,
         message: null,
-        date: null
+        date: null,
+        reference_date: null
       });
     }
 
     const mapped = mapAccessLockRow(lock);
     res.json({
+      id: mapped.id,
+      accessLocked: true,
       locked: true,
+      active: true,
+      status: "LOCKED",
       accessLocksEnabled,
       reason: mapped.reason,
+      lock_reason: mapped.lock_reason,
       reasonLabel: mapped.reasonLabel,
       reasonDetail: mapped.reasonDetail,
       message: mapped.message,
-      date: mapped.date
+      date: mapped.date,
+      reference_date: mapped.reference_date
     });
   })
 );

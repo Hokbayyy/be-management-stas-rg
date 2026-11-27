@@ -19,12 +19,16 @@ const {
   minIsoDate
 } = require("../../utils/attendanceHistory");
 const {
+  buildAccessLockErrorPayload,
   createAttendanceAbsentLocks,
   createCheckoutMissing22Locks,
   createWfhCheckinMissingLocks,
   createRisetWeeklyHoursUnderTargetLocks,
   createWorkHoursUnder8Locks,
-  deactivateAttendanceAbsentLocksForDate
+  deactivateAttendanceAbsentLocksForDate,
+  getActiveLockForStudent,
+  normalizeCutoffTime,
+  normalizeStudentType
 } = require("../../utils/studentAccessLocks");
 const { requireSafeId } = require("../../utils/securityValidation");
 const {
@@ -460,15 +464,12 @@ router.post(
       return res.status(403).json({ message: "Role tidak diizinkan melakukan check-in." });
     }
 
-    if (isCheckInAfterCutoff()) {
-      return res.status(400).json({
-        message: "Check-in tidak diizinkan setelah pukul 22.00 WIB.",
-        code: "CHECKIN_AFTER_CUTOFF"
-      });
+    if (role === "mahasiswa" && !req.authUser?.id) {
+      return res.status(401).json({ message: "Autentikasi diperlukan." });
     }
 
     const { studentId, latitude, longitude, accuracy } = req.body || {};
-    const studentIdInput = role === "mahasiswa" ? req.authUser?.id || studentId : studentId;
+    const studentIdInput = role === "mahasiswa" ? req.authUser.id : studentId;
     const userLatitude = parseGpsNumber(latitude);
     const userLongitude = parseGpsNumber(longitude);
     const accuracyMetersValue = accuracy == null ? null : parseGpsNumber(accuracy);
@@ -501,10 +502,24 @@ router.post(
       [resolvedStudentId]
     );
     const studentStatus = studentCheck.rows[0]?.status;
-    if (studentStatus && studentStatus !== "Aktif") {
+    if (studentStatus && String(studentStatus).trim() !== "Aktif") {
       return res.status(403).json({
         message: "Mahasiswa berstatus Alumni/Non-Aktif tidak memiliki kewajiban absensi.",
         code: "STUDENT_NOT_ACTIVE"
+      });
+    }
+
+    if (role === "mahasiswa") {
+      const activeLock = await getActiveLockForStudent(resolvedStudentId);
+      if (activeLock) {
+        return res.status(423).json(buildAccessLockErrorPayload(activeLock));
+      }
+    }
+
+    if (isCheckInAfterCutoff()) {
+      return res.status(400).json({
+        message: "Check-in tidak diizinkan setelah pukul 22.00 WIB.",
+        code: "CHECKIN_AFTER_CUTOFF"
       });
     }
 
@@ -631,8 +646,12 @@ router.post(
       return res.status(403).json({ message: "Role tidak diizinkan melakukan check-out." });
     }
 
+    if (role === "mahasiswa" && !req.authUser?.id) {
+      return res.status(401).json({ message: "Autentikasi diperlukan." });
+    }
+
     const { studentId, latitude, longitude, accuracy, forceEarlyCheckout, earlyCheckoutAcknowledged } = req.body || {};
-    const studentIdInput = role === "mahasiswa" ? req.authUser?.id || studentId : studentId;
+    const studentIdInput = role === "mahasiswa" ? req.authUser.id : studentId;
     const userLatitude = parseGpsNumber(latitude);
     const userLongitude = parseGpsNumber(longitude);
     const accuracyMetersValue = accuracy == null ? null : parseGpsNumber(accuracy);
@@ -685,11 +704,18 @@ router.post(
 
     const student = studentResult.rows[0];
 
-    if (student.status && student.status !== "Aktif") {
+    if (student.status && String(student.status).trim() !== "Aktif") {
       return res.status(403).json({
         message: "Mahasiswa berstatus Alumni/Non-Aktif tidak memiliki kewajiban absensi.",
         code: "STUDENT_NOT_ACTIVE"
       });
+    }
+
+    if (role === "mahasiswa") {
+      const activeLock = await getActiveLockForStudent(resolvedStudentId);
+      if (activeLock) {
+        return res.status(423).json(buildAccessLockErrorPayload(activeLock));
+      }
     }
     const todayIso = getJakartaDateIso();
 
@@ -776,7 +802,7 @@ router.post(
     const requiredHours = attendanceRules.magangMinCheckoutHours;
 
     const isUnderMinMagangCheckout =
-      student.tipe === "Magang" &&
+      normalizeStudentType(student.tipe) === "magang" &&
       durationHoursValue < requiredHours;
     const isEarlyMagangCheckout =
       isUnderMinMagangCheckout &&
@@ -1181,12 +1207,18 @@ router.get(
     const currentTime = getJakartaTimeHm();
     const lockWindowOpen = canCreateAttendanceAbsentLock();
     const risetWeeklyHoursLockWindowOpen = canCreateRisetWeeklyHoursLock();
-    const missingCheckoutWindowOpen = currentTime >= ATTENDANCE_MISSING_CHECKOUT_LOCK_AFTER;
     const settings = await getSettingsAsync();
     const attendanceRules = getAttendanceRules(settings);
+    const missingCheckoutCutoff = normalizeCutoffTime(
+      attendanceRules.autoCheckoutTime,
+      ATTENDANCE_MISSING_CHECKOUT_LOCK_AFTER
+    );
+    const missingCheckoutWindowOpen = currentTime >= missingCheckoutCutoff;
     const magangMinCheckoutHours = attendanceRules.magangMinCheckoutHours;
     const todayHoliday = findNonWorkingDayForDate(settings, todayIso);
     const shouldCreateAbsentLocks = lockWindowOpen && !todayHoliday;
+
+    await ensureAttendanceColumns();
 
     if (todayHoliday) {
       await deactivateAttendanceAbsentLocksForDate({ date: todayIso });
@@ -1207,7 +1239,7 @@ router.get(
 
     const attendanceResult = await query(
       `
-      SELECT student_id, status, check_in_at, check_out_at, auto_checkout_reason,
+      SELECT student_id, status, check_in_at, check_out_at, checkout_source, auto_checkout, auto_checkout_reason,
              CASE
                WHEN check_in_at IS NOT NULL AND check_out_at IS NOT NULL
                THEN EXTRACT(EPOCH FROM (check_out_at - check_in_at)) / 3600.0
@@ -1319,9 +1351,18 @@ router.get(
       const targetHours = Number(student?.target_hours || 0);
       const hasApprovedWfhToday = leaveTypesByStudentId[studentId] === "wfh";
 
+      const studentType = normalizeStudentType(student?.tipe);
+      const isRisetStudent = studentType === "riset";
+      const isMagangStudent = studentType === "magang";
+      const approvedLeaveType = leaveTypesByStudentId[studentId] || null;
+      const hasApprovedNonWorkingLeave =
+        leaveSet.has(studentId) &&
+        approvedLeaveType !== "wfh" &&
+        approvedLeaveType !== "tugas_luar";
+
       if (
         risetWeeklyHoursLockWindowOpen &&
-        student?.tipe === "Riset" &&
+        isRisetStudent &&
         student?.status === "Aktif" &&
         targetHours > 0 &&
         currentHours < targetHours
@@ -1332,42 +1373,44 @@ router.get(
       if ((status === "Hadir" || status === "WFH" || status === "Tugas Luar") && attendance?.check_in_at) {
         presentIds.push(studentId);
 
+        const isAutoOrMissingCheckout =
+          !attendance.check_out_at ||
+          attendance.auto_checkout === true ||
+          attendance.checkout_source === "SYSTEM_AUTO" ||
+          attendance.auto_checkout_reason === ATTENDANCE_AUTO_CHECKOUT_REASON_22;
+
         if (status === "WFH") {
           leaveTypesByStudentId[studentId] = "wfh";
 
-          if (
-            !todayHoliday &&
-            missingCheckoutWindowOpen &&
-            attendance.check_in_at &&
-            (!attendance.check_out_at || attendance.auto_checkout_reason === ATTENDANCE_AUTO_CHECKOUT_REASON_22)
-          ) {
+          if (!todayHoliday && missingCheckoutWindowOpen && isAutoOrMissingCheckout) {
             wfhMissingCheckoutIds.push(studentId);
           }
 
           return;
         }
 
-        if (student?.tipe === "Magang" && !leaveSet.has(studentId) && !todayHoliday) {
+        if (isMagangStudent && !hasApprovedNonWorkingLeave && !todayHoliday) {
           const durationHours =
             attendance.duration_hours == null ? null : Number(attendance.duration_hours);
 
           if (
             attendance.check_in_at &&
             attendance.check_out_at &&
-            attendance.auto_checkout_reason !== ATTENDANCE_AUTO_CHECKOUT_REASON_22 &&
+            !isAutoOrMissingCheckout &&
             Number.isFinite(durationHours) &&
             durationHours < magangMinCheckoutHours
           ) {
             magangUnderHoursIds.push(studentId);
           }
+        }
 
-          if (
-            missingCheckoutWindowOpen &&
-            attendance.check_in_at &&
-            (!attendance.check_out_at || attendance.auto_checkout_reason === ATTENDANCE_AUTO_CHECKOUT_REASON_22)
-          ) {
-            magangMissingCheckoutIds.push(studentId);
-          }
+        if (
+          !todayHoliday &&
+          missingCheckoutWindowOpen &&
+          isAutoOrMissingCheckout &&
+          (status === "Tugas Luar" || !hasApprovedNonWorkingLeave)
+        ) {
+          magangMissingCheckoutIds.push(studentId);
         }
 
         return;
@@ -1412,7 +1455,7 @@ router.get(
 
       noInformationIds.push(studentId);
 
-      if (shouldCreateAbsentLocks && student?.tipe !== "Riset") {
+      if (shouldCreateAbsentLocks && !isRisetStudent) {
         absentIds.push(studentId);
       }
     });
@@ -1506,7 +1549,15 @@ router.get(
   "/",
   asyncHandler(async (req, res) => {
     const role = extractRole(req);
-    const studentId = role === "mahasiswa" ? req.authUser?.id || req.query.studentId : req.query.studentId;
+    if (!["mahasiswa", "operator", "dosen"].includes(role)) {
+      return res.status(403).json({ message: "Akses data absensi tidak diizinkan." });
+    }
+
+    if (role === "mahasiswa" && !req.authUser?.id) {
+      return res.status(401).json({ message: "Autentikasi diperlukan." });
+    }
+
+    const studentId = role === "mahasiswa" ? req.authUser.id : req.query.studentId;
     const { month } = req.query;
 
     if (!studentId) {
@@ -1517,6 +1568,13 @@ router.get(
 
     if (!resolvedStudentId) {
       return res.status(404).json({ message: "Mahasiswa tidak ditemukan." });
+    }
+
+    if (role === "mahasiswa") {
+      const activeLock = await getActiveLockForStudent(resolvedStudentId);
+      if (activeLock) {
+        return res.status(423).json(buildAccessLockErrorPayload(activeLock));
+      }
     }
 
     await ensureStudentWeeklyHoursColumns();

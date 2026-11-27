@@ -68,14 +68,27 @@ const DEFAULT_SETTINGS = {
 let settings = { ...DEFAULT_SETTINGS };
 let initialized = false;
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 function normalize(patch) {
-  return patch && typeof patch === "object" ? patch : {};
+  return isPlainObject(patch) ? patch : {};
 }
 
 function mergeSettings(current, patch) {
+  const base = normalize(current);
   const source = normalize(patch);
+  const currentAttendanceRules = {
+    ...DEFAULT_SETTINGS.attendanceRules,
+    ...normalize(base.attendanceRules)
+  };
   const sourceAttendanceRules = normalize(source.attendanceRules);
-  const currentAttendanceRules = normalize(current.attendanceRules);
+  const currentAccessLocks = {
+    ...DEFAULT_SETTINGS.accessLocks,
+    ...normalize(base.accessLocks)
+  };
+  const sourceAccessLocks = normalize(source.accessLocks);
   const sourceHolidays =
     Array.isArray(sourceAttendanceRules.holidays) && sourceAttendanceRules.holidays.length > 0
       ? sourceAttendanceRules.holidays
@@ -88,7 +101,7 @@ function mergeSettings(current, patch) {
     ? normalizeHolidays(sourceHolidays)
     : normalizeHolidays(currentAttendanceRules.holidays);
 
-  const mergedGps = { ...(current.gps || {}) };
+  const mergedGps = { ...DEFAULT_SETTINGS.gps, ...normalize(base.gps) };
   for (const [key, value] of Object.entries(normalize(source.gps))) {
     const numeric = parseGpsNumber(value);
     if (numeric != null) {
@@ -96,33 +109,54 @@ function mergeSettings(current, patch) {
     }
   }
 
+  const mergedAttendanceRules = {
+    ...currentAttendanceRules,
+    ...sourceAttendanceRules,
+    autoCheckoutEnabled:
+      typeof sourceAttendanceRules.autoCheckoutEnabled === "boolean"
+        ? sourceAttendanceRules.autoCheckoutEnabled
+        : currentAttendanceRules.autoCheckoutEnabled !== false,
+    autoCheckoutTime:
+      typeof sourceAttendanceRules.autoCheckoutTime === "string" &&
+      /^\d{2}:\d{2}$/.test(sourceAttendanceRules.autoCheckoutTime.trim())
+        ? sourceAttendanceRules.autoCheckoutTime.trim()
+        : currentAttendanceRules.autoCheckoutTime || DEFAULT_SETTINGS.attendanceRules.autoCheckoutTime,
+    holidays
+  };
+
+  const mergedAccessLocks = {
+    ...currentAccessLocks,
+    ...sourceAccessLocks,
+    enabled:
+      typeof sourceAccessLocks.enabled === "boolean"
+        ? sourceAccessLocks.enabled
+        : currentAccessLocks.enabled !== false
+  };
+
   return {
-    ...current,
+    ...base,
     ...source,
     holidays,
-    umum: { ...(current.umum || {}), ...(source.umum || {}) },
+    umum: { ...DEFAULT_SETTINGS.umum, ...normalize(base.umum), ...normalize(source.umum) },
     gps: mergedGps,
-    cuti: { ...(current.cuti || {}), ...(source.cuti || {}) },
+    cuti: { ...DEFAULT_SETTINGS.cuti, ...normalize(base.cuti), ...normalize(source.cuti) },
     notif: {
-      ...(current.notif || {}),
-      ...(source.notif || {}),
+      ...DEFAULT_SETTINGS.notif,
+      ...normalize(base.notif),
+      ...normalize(source.notif),
       reminder: {
-        ...((current.notif || {}).reminder || {}),
-        ...((source.notif || {}).reminder || {})
+        ...DEFAULT_SETTINGS.notif.reminder,
+        ...normalize(base.notif?.reminder),
+        ...normalize(source.notif?.reminder)
       },
       events: Array.isArray(source?.notif?.events)
         ? source.notif.events
-        : (current.notif || {}).events || []
+        : Array.isArray(base?.notif?.events)
+          ? base.notif.events
+          : DEFAULT_SETTINGS.notif.events
     },
-    attendanceRules: {
-      ...currentAttendanceRules,
-      ...sourceAttendanceRules,
-      holidays
-    },
-    accessLocks: {
-      ...(current.accessLocks || {}),
-      ...(source.accessLocks || {})
-    }
+    attendanceRules: mergedAttendanceRules,
+    accessLocks: mergedAccessLocks
   };
 }
 
@@ -189,9 +223,16 @@ async function updateSettings(patch) {
   return settings;
 }
 
+function resetSettingsCache() {
+  settings = { ...DEFAULT_SETTINGS };
+  initialized = false;
+}
+
 module.exports = {
   getSettings,
   getSettingsAsync,
   DEFAULT_SETTINGS,
+  mergeSettings,
+  resetSettingsCache,
   updateSettings
 };

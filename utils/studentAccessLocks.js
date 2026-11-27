@@ -58,6 +58,66 @@ const ACCESS_LOCK_REASON_DETAILS = {
 };
 
 let ensureTablePromise = null;
+let ensureAttendanceLockColumnsPromise = null;
+
+const ACCESS_LOCK_TIMEZONE = "Asia/Jakarta";
+const AUTO_CHECKOUT_REASON_22 = "AUTO_CHECKOUT_22_00";
+
+function normalizeStudentType(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function normalizeCutoffTime(value, fallback = "22:00") {
+  const normalized = String(value || "").trim();
+  return /^\d{2}:\d{2}$/.test(normalized) ? normalized : fallback;
+}
+
+function getJakartaDateTimeParts(date = new Date()) {
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: ACCESS_LOCK_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    hourCycle: "h23"
+  });
+
+  const parts = formatter.formatToParts(date).reduce((acc, item) => {
+    acc[item.type] = item.value;
+    return acc;
+  }, {});
+
+  const hour = parts.hour === "24" ? "00" : parts.hour;
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    time: `${hour}:${parts.minute}`
+  };
+}
+
+async function ensureAttendanceAutoCheckoutLockColumns() {
+  if (!ensureAttendanceLockColumnsPromise) {
+    ensureAttendanceLockColumnsPromise = (async () => {
+      try {
+        await query(`
+          ALTER TABLE attendance_records
+          ADD COLUMN IF NOT EXISTS check_out_accuracy_meters DOUBLE PRECISION,
+          ADD COLUMN IF NOT EXISTS checkout_source TEXT,
+          ADD COLUMN IF NOT EXISTS auto_checkout BOOLEAN NOT NULL DEFAULT FALSE,
+          ADD COLUMN IF NOT EXISTS auto_checkout_reason TEXT
+        `);
+      } catch (err) {
+        ensureAttendanceLockColumnsPromise = null;
+        if (err.code === "ECONNREFUSED" || err.code === "ENOTFOUND" || err.code === "42P01") {
+          return;
+        }
+        throw err;
+      }
+    })();
+  }
+  await ensureAttendanceLockColumnsPromise;
+}
 
 async function ensureStudentAccessLockTable() {
   if (!ensureTablePromise) {
@@ -85,7 +145,9 @@ async function ensureStudentAccessLockTable() {
         ON student_access_locks(student_id, active, lock_date DESC)
       `);
 
-      // Auto-unlock invalid daily attendance locks erroneously created for Riset students
+      // Auto-unlock invalid daily attendance absent locks erroneously created for Riset students
+      // (Riset students have weekly hour targets, not daily morning check-in requirements,
+      // but once checked in they must still check out manually before 22:00 WIB.)
       await query(`
         UPDATE student_access_locks sal
         SET status = 'UNLOCKED',
@@ -95,8 +157,8 @@ async function ensureStudentAccessLockTable() {
             updated_at = NOW()
         FROM students s
         WHERE sal.student_id = s.id
-          AND s.tipe = 'Riset'
-          AND sal.reason IN ('ATTENDANCE_ABSENT', 'CHECKOUT_MISSING_22')
+          AND LOWER(BTRIM(COALESCE(s.tipe, ''))) = 'riset'
+          AND sal.reason = 'ATTENDANCE_ABSENT'
           AND sal.active = TRUE
       `);
 
@@ -233,6 +295,24 @@ function mapAccessLockRow(row) {
     unlocked_by: row.unlocked_by || null,
     unlockedBy: row.unlocked_by || null,
     message: locked ? reasonDetail.message : null
+  };
+}
+
+function buildAccessLockErrorPayload(lock) {
+  const mappedLock = mapAccessLockRow(lock);
+  return {
+    accessLocked: true,
+    locked: true,
+    active: true,
+    status: "LOCKED",
+    id: mappedLock.id,
+    reason: mappedLock.reason,
+    lock_reason: mappedLock.lock_reason,
+    reasonLabel: mappedLock.reasonLabel,
+    reasonDetail: mappedLock.reasonDetail,
+    date: mappedLock.date,
+    reference_date: mappedLock.reference_date,
+    message: mappedLock.message
   };
 }
 
@@ -724,14 +804,144 @@ async function getPicketSubmissionLockDebugSnapshot({ studentId, date = null } =
   };
 }
 
-async function getActiveLockForStudent(studentIdOrUserId, { respectGlobalSetting = true } = {}) {
+async function createOverdueCheckoutMissing22LocksForStudent(studentId, now = new Date()) {
+  if (!studentId) return [];
+  await ensureStudentAccessLockTable();
+
+  const settings = await getSettingsAsync();
+  if (!areStudentAccessLocksEnabled(settings)) {
+    return [];
+  }
+
+  const tableCheck = await query(
+    `
+    SELECT
+      to_regclass('public.attendance_records') AS attendance_records,
+      to_regclass('public.leave_requests') AS leave_requests
+    `
+  );
+  const tables = tableCheck.rows[0] || {};
+  if (!tables.attendance_records) {
+    return [];
+  }
+
+  await ensureAttendanceAutoCheckoutLockColumns();
+
+  const attendanceRules = settings?.attendanceRules || {};
+  const autoCheckoutEnabled = attendanceRules.autoCheckoutEnabled !== false;
+  const cutoffTime = normalizeCutoffTime(attendanceRules.autoCheckoutTime, "22:00");
+  const nowParts = getJakartaDateTimeParts(now);
+
+  const leaveExemptionClause = tables.leave_requests
+    ? `
+      AND (
+        ar.status IN ('WFH', 'Tugas Luar')
+        OR NOT EXISTS (
+          SELECT 1
+          FROM leave_requests lr
+          WHERE lr.student_id = ar.student_id
+            AND LOWER(BTRIM(lr.status)) = 'disetujui'
+            AND LOWER(BTRIM(COALESCE(lr.jenis_pengajuan, 'cuti'))) NOT IN ('wfh', 'tugas_luar')
+            AND ar.attendance_date BETWEEN lr.periode_start AND lr.periode_end
+        )
+      )
+    `
+    : "";
+
+  const overdueResult = await query(
+    `
+    SELECT ar.id,
+           ar.student_id,
+           TO_CHAR(ar.attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
+           ar.status,
+           ar.check_in_at,
+           ar.check_out_at
+    FROM attendance_records ar
+    JOIN students s ON s.id = ar.student_id
+    JOIN users u ON u.id = s.user_id
+    WHERE ar.student_id = $1
+      AND s.status = 'Aktif'
+      AND u.is_active = TRUE
+      AND ar.status IN ('Hadir', 'WFH', 'Tugas Luar')
+      AND ar.check_in_at IS NOT NULL
+      AND (
+        ar.attendance_date < $2::date
+        OR (
+          ar.attendance_date = $2::date
+          AND $3::text >= $4::text
+          AND ar.check_in_at <= (($2::date + $4::time) AT TIME ZONE 'Asia/Jakarta')
+        )
+      )
+      AND (
+        ar.check_out_at IS NULL
+        OR ar.auto_checkout = TRUE
+        OR ar.checkout_source = 'SYSTEM_AUTO'
+        OR ar.auto_checkout_reason = $5
+      )
+      ${leaveExemptionClause}
+      AND NOT EXISTS (
+        SELECT 1
+        FROM student_access_locks sal
+        WHERE sal.student_id = ar.student_id
+          AND sal.lock_date = ar.attendance_date
+          AND sal.reason = $6
+      )
+    ORDER BY ar.attendance_date ASC
+    `,
+    [
+      studentId,
+      nowParts.date,
+      nowParts.time,
+      cutoffTime,
+      AUTO_CHECKOUT_REASON_22,
+      ACCESS_LOCK_REASON_CHECKOUT_MISSING_22
+    ]
+  );
+
+  const createdIds = [];
+  for (const row of overdueResult.rows) {
+    const attendanceDate = row.attendance_date_text;
+    if (!attendanceDate || findNonWorkingDayForDate(settings, attendanceDate)) {
+      continue;
+    }
+
+    if (autoCheckoutEnabled && !row.check_out_at) {
+      await query(
+        `
+        UPDATE attendance_records
+        SET check_out_at = GREATEST(check_in_at, ($2::date + $3::time) AT TIME ZONE 'Asia/Jakarta'),
+            check_out_lat = NULL,
+            check_out_lng = NULL,
+            check_out_accuracy_meters = NULL,
+            checkout_source = 'SYSTEM_AUTO',
+            auto_checkout = TRUE,
+            auto_checkout_reason = $4,
+            updated_at = NOW()
+        WHERE id = $1
+          AND check_out_at IS NULL
+        `,
+        [row.id, attendanceDate, cutoffTime, AUTO_CHECKOUT_REASON_22]
+      );
+    }
+
+    const ids = await createCheckoutMissing22Locks({
+      studentIds: [studentId],
+      date: attendanceDate
+    });
+    createdIds.push(...ids);
+  }
+
+  return createdIds;
+}
+
+async function getActiveLockForStudent(studentIdOrUserId, { respectGlobalSetting = true, now = new Date() } = {}) {
   await ensureStudentAccessLockTable();
   const student = await resolveStudentRecord(studentIdOrUserId);
   if (!student) return null;
 
   // Mahasiswa yang sudah tidak aktif (mengundurkan diri, alumni, dll.)
   // tidak perlu kena access lock apapun — mereka tidak perlu absen lagi.
-  if (student.status && student.status !== 'Aktif') return null;
+  if (student.status && String(student.status).trim() !== "Aktif") return null;
 
   const settings = await getSettingsAsync();
   if (respectGlobalSetting && !areStudentAccessLocksEnabled(settings)) {
@@ -742,7 +952,10 @@ async function getActiveLockForStudent(studentIdOrUserId, { respectGlobalSetting
     deactivatePicketLocksCoveredByApprovedStudentLeave(student.id),
     deactivatePicketLocksCoveredByEffectiveHolidays({ studentId: student.id })
   ]);
-  await createOverduePicketSubmissionMissingLocksForStudent(student.id);
+  await Promise.all([
+    createOverduePicketSubmissionMissingLocksForStudent(student.id),
+    createOverdueCheckoutMissing22LocksForStudent(student.id, now)
+  ]);
 
   const result = await query(
     `
@@ -757,10 +970,10 @@ async function getActiveLockForStudent(studentIdOrUserId, { respectGlobalSetting
       AND sal.active = TRUE
       AND sal.locked = TRUE
       AND sal.status = 'LOCKED'
-      AND NOT (sal.reason IN ($2, $3) AND s.tipe = 'Riset')
+      AND NOT (sal.reason = $2 AND LOWER(BTRIM(COALESCE(s.tipe, ''))) = 'riset')
     ORDER BY sal.lock_date DESC, sal.locked_at DESC
     `,
-    [student.id, ACCESS_LOCK_REASON_ATTENDANCE_ABSENT, ACCESS_LOCK_REASON_CHECKOUT_MISSING_22]
+    [student.id, ACCESS_LOCK_REASON_ATTENDANCE_ABSENT]
   );
 
   for (const row of result.rows) {
@@ -787,7 +1000,7 @@ async function listAccessLocks({ status = null, search = null } = {}) {
   ]);
   const activeOnly = String(status || "").toLowerCase() === "active";
   const searchValue = String(search || "").trim();
-  const params = [activeOnly, ACCESS_LOCK_REASON_ATTENDANCE_ABSENT, ACCESS_LOCK_REASON_CHECKOUT_MISSING_22];
+  const params = [activeOnly, ACCESS_LOCK_REASON_ATTENDANCE_ABSENT];
   const searchClause = searchValue
     ? (() => {
         params.push(`%${searchValue}%`);
@@ -814,7 +1027,7 @@ async function listAccessLocks({ status = null, search = null } = {}) {
       JOIN students s ON s.id = sal.student_id
       JOIN users u ON u.id = s.user_id
       WHERE ($1::boolean = FALSE OR (sal.active = TRUE AND sal.locked = TRUE AND sal.status = 'LOCKED' AND s.status = 'Aktif'))
-        AND NOT (sal.reason IN ($2, $3) AND s.tipe = 'Riset' AND sal.active = TRUE AND sal.locked = TRUE AND sal.status = 'LOCKED')
+        AND NOT (sal.reason = $2 AND LOWER(BTRIM(COALESCE(s.tipe, ''))) = 'riset' AND sal.active = TRUE AND sal.locked = TRUE AND sal.status = 'LOCKED')
         ${searchClause}
       ORDER BY sal.student_id, sal.lock_date DESC, sal.locked_at DESC
     )
@@ -875,25 +1088,32 @@ async function unlockAccessLock({ id, unlockedBy }) {
 }
 
 async function studentAccessLockMiddleware(req, res, next) {
-  if (String(req.authUser?.role || "").toLowerCase() !== "mahasiswa") {
+  if (String(req.authUser?.role || "").trim().toLowerCase() !== "mahasiswa") {
     return next();
   }
 
-  const path = req.path || "";
-  const method = req.method || "GET";
+  const path = String(req.path || "").toLowerCase().replace(/\/+$/, "") || "/";
+  const method = String(req.method || "GET").toUpperCase();
   const allowed =
-    path.startsWith("/api/auth") ||
-    path.startsWith("/api/v1/auth") ||
-    path.startsWith("/api/health") ||
-    path.startsWith("/api/v1/health") ||
-    path.startsWith("/api/profile") ||
-    path.startsWith("/api/v1/profile") ||
-    path.startsWith("/api/user-ui-state") ||
-    path.startsWith("/api/v1/user-ui-state") ||
+    path === "/api/auth" ||
+    path.startsWith("/api/auth/") ||
+    path === "/api/v1/auth" ||
+    path.startsWith("/api/v1/auth/") ||
+    path === "/api/health" ||
+    path.startsWith("/api/health/") ||
+    path === "/api/v1/health" ||
+    path.startsWith("/api/v1/health/") ||
+    path === "/api/profile" ||
+    path.startsWith("/api/profile/") ||
+    path === "/api/v1/profile" ||
+    path.startsWith("/api/v1/profile/") ||
+    path === "/api/user-ui-state" ||
+    path.startsWith("/api/user-ui-state/") ||
+    path === "/api/v1/user-ui-state" ||
+    path.startsWith("/api/v1/user-ui-state/") ||
     (method === "GET" && (path === "/api/picket/managers/me" || path === "/api/v1/picket/managers/me")) ||
     (method === "GET" && (path === "/api/picket/students" || path === "/api/v1/picket/students")) ||
-    path.startsWith("/api/picket/student-days") ||
-    path.startsWith("/api/v1/picket/student-days") ||
+    (method === "GET" && (path === "/api/picket/student-days" || path === "/api/v1/picket/student-days")) ||
     (method === "GET" && (path === "/api/picket/today" || path === "/api/v1/picket/today")) ||
     (method === "GET" && (path === "/api/picket/history" || path === "/api/v1/picket/history")) ||
     (method === "POST" && (path === "/api/picket/submissions" || path === "/api/v1/picket/submissions")) ||
@@ -904,16 +1124,8 @@ async function studentAccessLockMiddleware(req, res, next) {
   try {
     const lock = await getActiveLockForStudent(req.authUser.id);
     if (!lock) return next();
-    const mappedLock = mapAccessLockRow(lock);
 
-    return res.status(423).json({
-      message: mappedLock.message,
-      accessLocked: true,
-      reason: mappedLock.reason,
-      reasonLabel: mappedLock.reasonLabel,
-      reasonDetail: mappedLock.reasonDetail,
-      date: mappedLock.date
-    });
+    return res.status(423).json(buildAccessLockErrorPayload(lock));
   } catch (error) {
     return next(error);
   }
@@ -931,6 +1143,7 @@ module.exports = {
   ACCESS_LOCK_REASON_RESEARCH_WEEKLY_LOW_HOURS,
   ACCESS_LOCK_REASON_WORK_HOURS_UNDER_8,
   areStudentAccessLocksEnabled,
+  buildAccessLockErrorPayload,
   createCheckoutMissing22Locks,
   createWfhCheckinMissingLocks,
   createAttendanceAbsentLocks,
@@ -938,6 +1151,7 @@ module.exports = {
   deactivatePicketLocksCoveredByEffectiveHolidays,
   deactivatePicketLocksCoveredByApprovedStudentLeave,
   getPicketSubmissionLockDebugSnapshot,
+  createOverdueCheckoutMissing22LocksForStudent,
   createOverduePicketSubmissionMissingLocksForStudent,
   createPicketSubmissionInvalidLocks,
   createPicketSubmissionMissingLocks,
@@ -949,9 +1163,12 @@ module.exports = {
   deactivateAttendanceAbsentLocksForDate,
   ensureStudentAccessLockTable,
   getActiveLockForStudent,
+  getJakartaDateTimeParts,
   getLockReasonDetail,
   listAccessLocks,
   mapAccessLockRow,
+  normalizeCutoffTime,
+  normalizeStudentType,
   studentAccessLockMiddleware,
   unlockAccessLock
 };
