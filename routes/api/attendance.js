@@ -11,6 +11,7 @@ const { extractRole } = require("../../utils/roleGuard");
 const { resolveStudentId } = require("../../utils/studentResolver");
 const {
   buildAttendanceHistory,
+  buildAttendanceMonthlyStats,
   formatAttendanceDuration,
   formatAttendanceTime,
   getJakartaDateIso,
@@ -1290,7 +1291,7 @@ router.get(
       JOIN users u ON u.id = s.user_id
       LEFT JOIN attendance_records ar
         ON ar.student_id = s.id
-       AND ar.status IN ('Hadir', 'WFH')
+       AND ar.status IN ('Hadir', 'WFH', 'Tugas Luar')
        AND ar.check_in_at IS NOT NULL
        AND ar.attendance_date >= date_trunc('week', (NOW() AT TIME ZONE 'Asia/Jakarta')::date)::date
        AND ar.attendance_date <= (NOW() AT TIME ZONE 'Asia/Jakarta')::date
@@ -1553,11 +1554,14 @@ router.get(
       return res.status(403).json({ message: "Akses data absensi tidak diizinkan." });
     }
 
-    if (role === "mahasiswa" && !req.authUser?.id) {
+    if (role === "mahasiswa" && !(req.authUser?.id || req.user?.id)) {
       return res.status(401).json({ message: "Autentikasi diperlukan." });
     }
 
-    const studentId = role === "mahasiswa" ? req.authUser.id : req.query.studentId;
+    const studentId =
+      role === "mahasiswa"
+        ? req.authUser?.id || req.user?.id
+        : req.query.studentId || req.query.userId;
     const { month } = req.query;
 
     if (!studentId) {
@@ -1631,13 +1635,13 @@ router.get(
 
     const leaves = await query(
       `
-      SELECT 
-        periode_start,
-        periode_end,
+      SELECT
+        TO_CHAR(periode_start, 'YYYY-MM-DD') AS periode_start,
+        TO_CHAR(periode_end, 'YYYY-MM-DD') AS periode_end,
         COALESCE(jenis_pengajuan, 'cuti') AS jenis_pengajuan
       FROM leave_requests
       WHERE student_id = $1
-        AND status = 'Disetujui'
+        AND LOWER(BTRIM(status)) = LOWER('Disetujui')
         AND TO_CHAR(periode_start, 'YYYY-MM') <= $2
         AND TO_CHAR(periode_end, 'YYYY-MM') >= $2
         AND periode_end >= $3::date
@@ -1699,18 +1703,21 @@ router.get(
       : 0;
 
     const todayAttendance = attendanceMap.get(todayIso);
+    const monthlyStats = buildAttendanceMonthlyStats(summary);
 
     // Priority: active attendance record beats leave status
-    // so WFH students who checked in show "Berlangsung" (not "WFH" from leaveSet)
+    // so WFH/Tugas Luar students who checked in show "Berlangsung" (not "WFH" from leaveSet)
     const todayStatus = todayAttendance?.check_in_at && !todayAttendance?.check_out_at
       ? "Berlangsung"
       : todayAttendance?.check_out_at
         ? "Selesai"
-        : todayHoliday
-          ? "Libur"
-          : leaveSet.has(todayIso)
-            ? leaveMap.get(todayIso) || "Cuti"
-            : "Belum Check-in";
+        : todayAttendance?.status
+          ? todayAttendance.status
+          : todayHoliday
+            ? "Libur"
+            : leaveSet.has(todayIso)
+              ? leaveMap.get(todayIso) || "Cuti"
+              : "Belum Check-in";
 
     res.json({
       month: monthValue,
@@ -1740,6 +1747,8 @@ router.get(
       isHoliday: Boolean(todayHoliday),
       todayHoliday,
       holidays: attendanceRules.holidays,
+      summary,
+      monthlyStats,
       chartData: [
         { name: "Hadir", value: summary.hadir, color: "#0AB600" },
         { name: "Tidak Hadir", value: summary.tidakHadir, color: "#EF4444" },
@@ -1747,6 +1756,7 @@ router.get(
         { name: "Izin", value: summary.izin, color: "#3B82F6" },
         { name: "Sakit", value: summary.sakit, color: "#F43F5E" },
         { name: "WFH", value: summary.wfh, color: "#0EA5E9" },
+        { name: "Tugas Luar", value: summary.tugasLuar, color: "#14B8A6" },
         { name: "Libur", value: summary.libur, color: "#94A3B8" }
       ],
       today: {
@@ -1766,6 +1776,8 @@ router.get(
               timeZone: "Asia/Jakarta"
             })
           : "--:--",
+        checkInAt: todayAttendance?.check_in_at || null,
+        checkOutAt: todayAttendance?.check_out_at || null,
         status: todayStatus,
         autoCheckout: Boolean(todayAttendance?.auto_checkout),
         checkoutSource: todayAttendance?.checkout_source || null,

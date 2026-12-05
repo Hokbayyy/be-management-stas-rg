@@ -391,7 +391,7 @@ CREATE TABLE IF NOT EXISTS leave_requests (
   periode_start DATE NOT NULL,
   periode_end DATE NOT NULL,
   durasi INTEGER NOT NULL,
-  jenis_pengajuan TEXT NOT NULL DEFAULT 'cuti' CHECK (jenis_pengajuan IN ('cuti', 'izin', 'sakit', 'wfh')),
+  jenis_pengajuan TEXT NOT NULL DEFAULT 'cuti' CHECK (jenis_pengajuan IN ('cuti', 'izin', 'sakit', 'wfh', 'tugas_luar')),
   counts_against_leave_quota BOOLEAN NOT NULL DEFAULT TRUE,
   counts_against_wfh_quota BOOLEAN NOT NULL DEFAULT FALSE,
   alasan TEXT NOT NULL,

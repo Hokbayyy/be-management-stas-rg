@@ -18,10 +18,20 @@ const {
 } = require("../../utils/studentAccessLocks");
 const { requireSafeId } = require("../../utils/securityValidation");
 const { getJakartaMonthBounds } = require("../../utils/jakartaWeek");
-const { findNonWorkingDayForDate } = require("../../utils/holidays");
+const { findNonWorkingDayForDate, getHolidayRules } = require("../../utils/holidays");
 const { listEffectivePicketHolidays } = require("../../utils/effectivePicketHolidays");
 const { ensureStudentDocumentsTable, fetchStudentDocuments } = require("../../utils/studentDocuments");
 const { ensurePicketTables } = require("../../utils/picketService");
+const {
+  buildAttendanceHistory,
+  buildAttendanceMonthlyStats,
+  getJakartaDateIso,
+  maxIsoDate,
+  minIsoDate,
+  normalizeLeaveStatus,
+  resolveDashboardAttendanceToday
+} = require("../../utils/attendanceHistory");
+const { normalizeRisetWeeklyMinHours } = require("../../utils/risetWeeklyMonitor");
 
 const router = express.Router();
 
@@ -582,7 +592,23 @@ async function ensureStudentDashboardSchema() {
         ALTER TABLE leave_requests
         DROP CONSTRAINT IF EXISTS leave_requests_jenis_pengajuan_check,
         ADD CONSTRAINT leave_requests_jenis_pengajuan_check
-          CHECK (jenis_pengajuan IN ('cuti', 'izin', 'sakit', 'wfh'))
+          CHECK (jenis_pengajuan IN ('cuti', 'izin', 'sakit', 'wfh', 'tugas_luar'))
+      `);
+
+      await query(`
+        ALTER TABLE attendance_records
+        ADD COLUMN IF NOT EXISTS check_out_accuracy_meters DOUBLE PRECISION,
+        ADD COLUMN IF NOT EXISTS checkout_source TEXT,
+        ADD COLUMN IF NOT EXISTS auto_checkout BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS auto_checkout_reason TEXT,
+        ADD COLUMN IF NOT EXISTS note TEXT
+      `);
+
+      await query(`
+        ALTER TABLE attendance_records
+        DROP CONSTRAINT IF EXISTS attendance_records_status_check,
+        ADD CONSTRAINT attendance_records_status_check
+          CHECK (status IN ('Hadir', 'Tidak Hadir', 'Cuti', 'WFH', 'Izin', 'Sakit', 'Libur', 'Tugas Luar'))
       `);
     })().catch((err) => {
       ensureStudentDashboardSchemaPromise = null;
@@ -593,11 +619,28 @@ async function ensureStudentDashboardSchema() {
   return ensureStudentDashboardSchemaPromise;
 }
 
+function formatIsoDateForIdLocale(value) {
+  if (!value) return "-";
+  const raw = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const [year, month, day] = raw.split("-").map(Number);
+    return new Date(Date.UTC(year, month - 1, day)).toLocaleDateString("id-ID", {
+      timeZone: "UTC"
+    });
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return "-";
+  return parsed.toLocaleDateString("id-ID", { timeZone: DASHBOARD_TIMEZONE });
+}
+
 router.get(
   "/student",
   asyncHandler(async (req, res) => {
     const role = extractRole(req);
-    const userId = role === "mahasiswa" ? req.authUser?.id : req.query.userId;
+    const userId =
+      role === "mahasiswa"
+        ? req.authUser?.id || req.user?.id
+        : req.query.userId || req.query.studentId;
 
     if (!["mahasiswa", "operator"].includes(role)) {
       return res.status(403).json({
@@ -617,8 +660,9 @@ router.get(
 
     const studentResult = await query(
       `
-      SELECT 
+      SELECT
         id,
+        user_id,
         nim,
         pembimbing,
         status,
@@ -628,7 +672,8 @@ router.get(
         COALESCE(jam_minggu_target, 0)::numeric AS jam_minggu_target,
         TO_CHAR(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS active_start_date
       FROM students
-      WHERE user_id = $1
+      WHERE user_id = $1 OR id = $1
+      ORDER BY CASE WHEN user_id = $1 THEN 0 ELSE 1 END
       LIMIT 1
       `,
       [userId]
@@ -642,6 +687,13 @@ router.get(
 
     const studentRow = studentResult.rows[0];
     const studentId = studentRow.id;
+    const studentUserId = studentRow.user_id || userId;
+    const todayIso = getJakartaDateIso();
+    const monthBounds = getJakartaMonthBounds(new Date());
+    const monthValue = todayIso.slice(0, 7);
+    const activeStartDate = studentRow.active_start_date || monthBounds.startDate;
+    const effectiveStartDate = maxIsoDate(monthBounds.startDate, activeStartDate);
+    const effectiveEndDate = minIsoDate(monthBounds.endDate, todayIso);
 
     const [
       researchRows,
@@ -663,11 +715,11 @@ router.get(
         JOIN research_memberships rm ON rm.project_id = rp.id
         WHERE rm.user_id = $1
           AND COALESCE(rm.status, 'Aktif') = 'Aktif'
-          AND (rm.selesai IS NULL OR rm.selesai >= CURRENT_DATE)
+          AND (rm.selesai IS NULL OR rm.selesai >= $2::date)
         ORDER BY rp.id
         LIMIT 100
         `,
-        [userId]
+        [studentUserId, todayIso]
       ),
       query(
         `
@@ -676,11 +728,11 @@ router.get(
         JOIN research_milestones m ON m.project_id = rm.project_id
         WHERE rm.user_id = $1
           AND COALESCE(rm.status, 'Aktif') = 'Aktif'
-          AND (rm.selesai IS NULL OR rm.selesai >= CURRENT_DATE)
+          AND (rm.selesai IS NULL OR rm.selesai >= $2::date)
         ORDER BY rm.project_id ASC, m.sort_order ASC, m.id ASC
         LIMIT 500
         `,
-        [userId]
+        [studentUserId, todayIso]
       ),
       query(
         `
@@ -694,8 +746,14 @@ router.get(
       ),
       query(
         `
-        SELECT id, status, durasi, periode_start, periode_end, jenis_pengajuan,
-               counts_against_leave_quota, counts_against_wfh_quota
+        SELECT id,
+               status,
+               durasi,
+               TO_CHAR(periode_start, 'YYYY-MM-DD') AS periode_start,
+               TO_CHAR(periode_end, 'YYYY-MM-DD') AS periode_end,
+               COALESCE(jenis_pengajuan, 'cuti') AS jenis_pengajuan,
+               counts_against_leave_quota,
+               counts_against_wfh_quota
         FROM leave_requests
         WHERE student_id = $1
         ORDER BY tanggal_pengajuan DESC
@@ -705,23 +763,41 @@ router.get(
       ),
       query(
         `
-        SELECT status
+        SELECT id,
+               TO_CHAR(attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
+               check_in_at,
+               check_out_at,
+               checkout_source,
+               auto_checkout,
+               auto_checkout_reason,
+               note,
+               status
         FROM attendance_records
         WHERE student_id = $1
-          AND date_trunc('month', attendance_date) = date_trunc('month', CURRENT_DATE)
-          AND attendance_date >= $2::date
-        LIMIT 31
+          AND TO_CHAR(attendance_date, 'YYYY-MM') = $2
+          AND attendance_date >= $3::date
+          AND attendance_date <= $4::date
+        ORDER BY attendance_date DESC
         `,
-        [studentId, studentRow.active_start_date]
+        [studentId, monthValue, effectiveStartDate, effectiveEndDate]
       ),
       query(
         `
-        SELECT check_in_at, check_out_at, status
+        SELECT id,
+               TO_CHAR(attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
+               check_in_at,
+               check_out_at,
+               checkout_source,
+               auto_checkout,
+               auto_checkout_reason,
+               note,
+               status
         FROM attendance_records
-        WHERE student_id = $1 AND attendance_date = CURRENT_DATE
+        WHERE student_id = $1
+          AND attendance_date = $2::date
         LIMIT 1
         `,
-        [studentId]
+        [studentId, todayIso]
       ),
       query(
         `
@@ -767,9 +843,10 @@ router.get(
       )
     ]);
 
-    const projects = researchRows.rows;
+    const projects = researchRows.rows || [];
+    const safeStudentDocuments = Array.isArray(studentDocuments) ? studentDocuments : [];
 
-    const milestonesByProject = milestonesRows.rows.reduce((acc, item) => {
+    const milestonesByProject = (milestonesRows.rows || []).reduce((acc, item) => {
       if (!acc[item.project_id]) acc[item.project_id] = [];
       acc[item.project_id].push({
         label: item.label,
@@ -778,14 +855,32 @@ router.get(
       return acc;
     }, {});
 
-    const attendanceHadir = attendanceRows.rows.filter((item) => ["Hadir", "WFH"].includes(item.status)).length;
-    const attendanceTotal = attendanceRows.rows.length;
+    const holidayRules = getHolidayRules(settings);
+    const todayHoliday = findNonWorkingDayForDate(settings, todayIso);
+    const approvedLeavesForMonth = (leaveRows.rows || []).filter(
+      (item) =>
+        String(item.status || "").trim().toLowerCase() === "disetujui" &&
+        item.periode_end >= effectiveStartDate &&
+        item.periode_start <= effectiveEndDate
+    );
 
-    const approvedLeaveCount = leaveRows.rows
+    const { attendanceMap, leaveSet, leaveMap, summary } = buildAttendanceHistory({
+      startDate: effectiveStartDate,
+      endDate: effectiveEndDate,
+      attendanceRows: attendanceRows.rows || [],
+      leaveRows: approvedLeavesForMonth,
+      activeStartDate,
+      holidays: holidayRules.holidays,
+      excludeHolidaysFromWorkdays: holidayRules.excludeHolidaysFromWorkdays
+    });
+
+    const { attendanceHadir, attendanceTotal } = buildAttendanceMonthlyStats(summary);
+
+    const approvedLeaveCount = (leaveRows.rows || [])
       .filter(
         (item) =>
-          item.status === "Disetujui" &&
-          item.jenis_pengajuan === "cuti" &&
+          String(item.status || "").trim().toLowerCase() === "disetujui" &&
+          String(item.jenis_pengajuan || "").trim().toLowerCase() === "cuti" &&
           item.counts_against_leave_quota !== false
       )
       .reduce((sum, item) => sum + Number(item.durasi || 0), 0);
@@ -794,28 +889,52 @@ router.get(
     const sisaCuti = Math.max(0, totalCuti - approvedLeaveCount);
 
     const wfhQuota = Number(studentRow.wfh_quota || 0);
-    const monthBounds = getJakartaMonthBounds(new Date());
-
-    const wfhUsed = leaveRows.rows.filter(
+    const wfhUsed = (leaveRows.rows || []).filter(
       (item) =>
-        item.status === "Disetujui" &&
-        item.jenis_pengajuan === "wfh" &&
+        String(item.status || "").trim().toLowerCase() === "disetujui" &&
+        String(item.jenis_pengajuan || "").trim().toLowerCase() === "wfh" &&
         item.counts_against_wfh_quota !== false &&
-        new Date(item.periode_start) >= new Date(monthBounds.startDate) &&
-        new Date(item.periode_start) <= new Date(monthBounds.endDate)
+        item.periode_start >= monthBounds.startDate &&
+        item.periode_start <= monthBounds.endDate
     ).length;
 
     const wfhRemaining = Math.max(0, wfhQuota - wfhUsed);
+    const wfhQuotaSource = "student";
 
-    const uploadedStudentDocumentCount = studentDocuments.filter((item) => item.fileUrl || item.file_url).length;
-    const dokSiapUnduh = letterRows.rows.filter((item) => item.status === "Siap Unduh").length + uploadedStudentDocumentCount;
-    const todayAttendance = todayAttendanceRows.rows[0] || null;
-    const certTerbitCount = certRows.rows.filter((item) => item.status === "Terbit").length;
-    const risetWeeklyHours = Number(weeklyAttendanceHoursResult.rows[0]?.total_hours || 0);
+    const uploadedStudentDocumentCount = safeStudentDocuments.filter(
+      (item) => item.fileUrl || item.file_url
+    ).length;
+    const dokSiapUnduh =
+      (letterRows.rows || []).filter((item) => item.status === "Siap Unduh").length +
+      uploadedStudentDocumentCount;
+
+    const todayAttendanceRecord =
+      todayAttendanceRows.rows?.[0] || attendanceMap.get(todayIso) || null;
+    const approvedLeaveTodayRow = (leaveRows.rows || []).find(
+      (item) =>
+        String(item.status || "").trim().toLowerCase() === "disetujui" &&
+        item.periode_start <= todayIso &&
+        item.periode_end >= todayIso
+    );
+    const approvedLeaveTodayStatus = leaveSet.has(todayIso)
+      ? leaveMap.get(todayIso) || "Cuti"
+      : approvedLeaveTodayRow
+        ? normalizeLeaveStatus(approvedLeaveTodayRow.jenis_pengajuan)
+        : null;
+
+    const attendanceToday = resolveDashboardAttendanceToday({
+      todayRecord: todayAttendanceRecord,
+      approvedLeaveStatus: approvedLeaveTodayStatus,
+      todayHoliday
+    });
+
+    const certTerbitCount = (certRows.rows || []).filter((item) => item.status === "Terbit").length;
+    const risetWeeklyHours = Number(weeklyAttendanceHoursResult.rows?.[0]?.total_hours || 0);
     const configuredRisetWeeklyTargetHours = Number(settings?.attendanceRules?.risetTargetWeeklyHours || 6);
-    const configuredRisetWeeklyMinHours = Number(settings?.attendanceRules?.risetMinWeeklyHours || 4);
     const risetWeeklyTargetHours = configuredRisetWeeklyTargetHours > 0 ? configuredRisetWeeklyTargetHours : 6;
-    const risetWeeklyMinHours = configuredRisetWeeklyMinHours > 0 ? configuredRisetWeeklyMinHours : 4;
+    const risetWeeklyMinHours = normalizeRisetWeeklyMinHours(
+      settings?.attendanceRules?.risetMinWeeklyHours
+    );
     const risetWeeklyRemainingHours = Math.max(0, risetWeeklyTargetHours - risetWeeklyHours);
     const risetWeeklyPct = risetWeeklyTargetHours > 0
       ? Math.min(100, Math.round((risetWeeklyHours / risetWeeklyTargetHours) * 100))
@@ -831,15 +950,25 @@ router.get(
       },
       student: {
         id: studentId,
+        userId: studentUserId,
+        nim: studentRow.nim,
         status: studentRow.status,
         studentStatus: studentRow.status,
         tipe: studentRow.tipe,
+        wfhQuota,
+        wfh_quota: wfhQuota,
+        wfhUsed,
+        wfh_used: wfhUsed,
+        wfhRemaining,
+        wfh_remaining: wfhRemaining,
+        wfhQuotaSource,
+        wfh_quota_source: wfhQuotaSource,
         jam_minggu_ini: risetWeeklyHours,
         jamMingguIni: risetWeeklyHours,
         jam_minggu_target: risetWeeklyTargetHours,
         jamMingguTarget: risetWeeklyTargetHours,
-        documents: studentDocuments,
-        student_documents: studentDocuments
+        documents: safeStudentDocuments,
+        student_documents: safeStudentDocuments
       },
       stats: {
         attendanceHadir,
@@ -868,7 +997,7 @@ router.get(
         wfhRemaining,
         manualWfhQuota: wfhQuota,
         mentorWfhQuota: null,
-        wfhQuotaSource: "student",
+        wfhQuotaSource,
         dokSiapUnduh
       },
       projects: projects.map((item) => ({
@@ -887,37 +1016,33 @@ router.get(
         progressColor: "bg-indigo-500"
       })),
       sprintTasks: [],
-      logbookRecent: logbookRows.rows.map((item) => ({
-        date: new Date(item.date).toLocaleDateString("id-ID"),
+      logbookRecent: (logbookRows.rows || []).map((item) => ({
+        date: formatIsoDateForIdLocale(item.date),
         riset: projects.find((p) => p.id === item.project_id)?.short_title || "Riset",
         desc: item.description || item.title,
         output: item.output || "-"
       })),
-      leaveRecent: leaveRows.rows.slice(0, 3).map((item) => ({
+      leaveRecent: (leaveRows.rows || []).slice(0, 3).map((item) => ({
         id: item.id,
         jenis: item.jenis_pengajuan,
         jenis_pengajuan: item.jenis_pengajuan,
-        period: `${new Date(item.periode_start).toLocaleDateString("id-ID")} - ${new Date(
+        period: `${formatIsoDateForIdLocale(item.periode_start)} - ${formatIsoDateForIdLocale(
           item.periode_end
-        ).toLocaleDateString("id-ID")}`,
+        )}`,
         durasi: `${item.durasi} hari`,
         status: item.status
       })),
       draftRecent: [],
-      letterRecent: letterRows.rows.map((item) => ({
+      letterRecent: (letterRows.rows || []).map((item) => ({
         id: item.id,
         jenis: item.jenis,
         status: item.status,
         tanggal: item.tanggal,
         estimasi: item.estimasi || null
       })),
-      certificates: certRows.rows,
+      certificates: certRows.rows || [],
       certificateTerbitCount: certTerbitCount,
-      attendanceToday: {
-        status: todayAttendance?.status || "Belum Check-in",
-        checkInAt: todayAttendance?.check_in_at || null,
-        checkOutAt: todayAttendance?.check_out_at || null
-      }
+      attendanceToday
     });
   })
 );

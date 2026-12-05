@@ -207,6 +207,7 @@ function buildAttendanceHistory({
     izin: 0,
     sakit: 0,
     wfh: 0,
+    tugasLuar: 0,
     tidakHadir: 0,
     libur: 0
   };
@@ -240,10 +241,13 @@ function buildAttendanceHistory({
     if (attendanceItem) {
       status = attendanceItem.status || "Hadir";
 
-      // Auto-correct: if record says "Hadir" but there's an approved WFH leave
-      // for this date, display as "WFH" (handles legacy records saved before the fix)
-      if (status === "Hadir" && leaveSet.has(isoDate) && leaveMap.get(isoDate) === "WFH") {
-        status = "WFH";
+      // Auto-correct: if record says "Hadir" but there's an approved WFH/Tugas Luar leave
+      // for this date, display the approved remote mode (handles legacy records saved before the fix)
+      if (status === "Hadir" && leaveSet.has(isoDate)) {
+        const approvedLeaveStatus = leaveMap.get(isoDate);
+        if (approvedLeaveStatus === "WFH" || approvedLeaveStatus === "Tugas Luar") {
+          status = approvedLeaveStatus;
+        }
       }
 
       statusColor = getStatusColor(status);
@@ -258,6 +262,10 @@ function buildAttendanceHistory({
         summary.sakit += 1;
       } else if (status === "WFH") {
         summary.wfh += 1;
+      } else if (status === "Tugas Luar") {
+        summary.tugasLuar += 1;
+      } else if (status === "Libur") {
+        summary.libur += 1;
       } else {
         summary.tidakHadir += 1;
       }
@@ -275,6 +283,8 @@ function buildAttendanceHistory({
         summary.sakit += 1;
       } else if (status === "WFH") {
         summary.wfh += 1;
+      } else if (status === "Tugas Luar") {
+        summary.tugasLuar += 1;
       } else {
         summary.cuti += 1;
       }
@@ -309,8 +319,64 @@ function buildAttendanceHistory({
   };
 }
 
+function buildAttendanceMonthlyStats(summary = {}) {
+  const attendanceHadir =
+    Number(summary.hadir || 0) +
+    Number(summary.wfh || 0) +
+    Number(summary.tugasLuar || 0);
+  const attendanceTotal =
+    attendanceHadir +
+    Number(summary.cuti || 0) +
+    Number(summary.izin || 0) +
+    Number(summary.sakit || 0) +
+    Number(summary.tidakHadir || 0);
+
+  return {
+    attendanceHadir,
+    attendanceTotal
+  };
+}
+
+function resolveDashboardAttendanceToday({
+  todayRecord = null,
+  approvedLeaveStatus = null,
+  todayHoliday = null
+} = {}) {
+  if (todayRecord) {
+    let status = todayRecord.status || "Hadir";
+
+    if (
+      status === "Hadir" &&
+      (approvedLeaveStatus === "WFH" || approvedLeaveStatus === "Tugas Luar")
+    ) {
+      status = approvedLeaveStatus;
+    }
+
+    return {
+      status,
+      checkInAt: todayRecord.check_in_at || null,
+      checkOutAt: todayRecord.check_out_at || null,
+      autoCheckout: Boolean(todayRecord.auto_checkout),
+      checkoutSource: todayRecord.checkout_source || null
+    };
+  }
+
+  const fallbackStatus = todayHoliday
+    ? "Libur"
+    : approvedLeaveStatus || "Belum Check-in";
+
+  return {
+    status: fallbackStatus,
+    checkInAt: null,
+    checkOutAt: null,
+    autoCheckout: false,
+    checkoutSource: null
+  };
+}
+
 module.exports = {
   buildAttendanceHistory,
+  buildAttendanceMonthlyStats,
   formatAttendanceDateLabel,
   formatAttendanceDuration,
   formatAttendanceTime,
@@ -318,5 +384,8 @@ module.exports = {
   getMonthBounds,
   maxIsoDate,
   minIsoDate,
-  resolveAttendanceRange
+  normalizeLeaveStatus,
+  normalizeToIsoDate,
+  resolveAttendanceRange,
+  resolveDashboardAttendanceToday
 };
