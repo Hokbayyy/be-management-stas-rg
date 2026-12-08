@@ -5,6 +5,7 @@ const { buildWhereClause } = require("../../utils/queryFilters");
 const { extractRole } = require("../../utils/roleGuard");
 const { resolveStudentId } = require("../../utils/studentResolver");
 const { createNotification } = require("../../utils/notificationService");
+const { cleanupAlumniPicketData } = require("../../utils/picketService");
 
 const router = express.Router();
 
@@ -462,6 +463,8 @@ router.patch(
          WHERE id = $1`,
         [wr.student_id, withdrawalAt.toISOString(), scheduledDeletionAt.toISOString()]
       );
+
+      await cleanupAlumniPicketData(wr.student_id, query);
 
       await sendNotification(
         wr.student_user_id,

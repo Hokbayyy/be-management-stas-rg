@@ -592,7 +592,7 @@ async function syncStudentAutoReminders({ userId, role, forceCheck = false }) {
     try {
       const studentRes = await query(
         `
-        SELECT s.id AS student_id, COALESCE(u.name, s.name, 'Mahasiswa') AS student_name, s.status
+        SELECT s.id AS student_id, COALESCE(u.name, s.name, 'Mahasiswa') AS student_name, s.status, s.tipe, u.is_active
         FROM students s
         LEFT JOIN users u ON u.id = s.user_id
         WHERE s.user_id = $1
@@ -606,8 +606,9 @@ async function syncStudentAutoReminders({ userId, role, forceCheck = false }) {
       }
 
       const student = studentRes.rows[0];
-      const studentStatus = String(student.status || "Aktif").toLowerCase();
-      if (studentStatus === "lulus" || studentStatus === "nonaktif" || studentStatus === "alumni") {
+      const studentStatus = String(student.status || "Aktif").trim().toLowerCase();
+      const studentTipe = String(student.tipe || "").trim().toLowerCase();
+      if (studentStatus !== "aktif" || student.is_active === false) {
         return { checked: true, createdCount: 0 };
       }
 
@@ -615,13 +616,15 @@ async function syncStudentAutoReminders({ userId, role, forceCheck = false }) {
       const tomorrowIso = addIsoDays(todayIso, 1);
 
       const [picketCreated, deadlineCreated, checkoutCreated, checkinCreated] = await Promise.all([
-        checkPicketRemindersForStudent({
-          userId: normalizedUserId,
-          studentId: student.student_id,
-          studentName: student.student_name,
-          todayIso,
-          tomorrowIso
-        }),
+        ["magang", "riset"].includes(studentTipe)
+          ? checkPicketRemindersForStudent({
+              userId: normalizedUserId,
+              studentId: student.student_id,
+              studentName: student.student_name,
+              todayIso,
+              tomorrowIso
+            })
+          : Promise.resolve([]),
         checkTaskDeadlineRemindersForStudent({
           userId: normalizedUserId,
           studentName: student.student_name,

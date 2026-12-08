@@ -20,6 +20,7 @@ const draftReportTypesRouter = require("./draftReportTypes");
 const profileRouter = require("./profile");
 const systemSettingsRouter = require("./systemSettings");
 const wfhSettingsRouter = require("./wfhSettings");
+const wfhQuotaRequestsRouter = require("./wfhQuotaRequests");
 const exportsRouter = require("./exports");
 const notificationsRouter = require("./notifications");
 const cleanupRouter = require("./cleanup");
@@ -79,6 +80,11 @@ router.use("/profile", profileRouter);
 router.use("/notifications", notificationsRouter);
 router.use("/system-settings", systemSettingsRouter);
 router.use("/wfh-settings", requireRoleStrict(["operator"]), wfhSettingsRouter);
+router.use(
+  "/wfh-quota-requests",
+  requireRoleStrict(["mahasiswa", "operator", "admin"]),
+  wfhQuotaRequestsRouter
+);
 router.use("/student-access-locks", studentAccessLocksRouter);
 router.use("/user-ui-state", userUiStateRouter);
 router.use("/exports", requireRoleStrict(["operator"]), exportsRouter);

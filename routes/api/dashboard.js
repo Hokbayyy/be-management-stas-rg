@@ -32,6 +32,11 @@ const {
   resolveDashboardAttendanceToday
 } = require("../../utils/attendanceHistory");
 const { normalizeRisetWeeklyMinHours } = require("../../utils/risetWeeklyMonitor");
+const {
+  buildWfhQuotaSummary,
+  ensureWfhQuotaRequestsTable,
+  getApprovedWfhBonusForStudent
+} = require("../../utils/wfhQuotaBonus");
 
 const router = express.Router();
 
@@ -202,6 +207,9 @@ router.get(
       JOIN users u ON u.id = s.user_id
       LEFT JOIN picket_tasks pt ON pt.id = psch.task_id
       WHERE psch.schedule_date BETWEEN $1::date AND $2::date
+        AND s.status = 'Aktif'
+        AND s.tipe IN ('Magang', 'Riset')
+        AND u.is_active = TRUE
         AND NOT (psch.schedule_date = ANY($3::date[]))
         AND NOT EXISTS (
           SELECT 1
@@ -580,6 +588,7 @@ async function ensureStudentDashboardSchema() {
       `);
 
       await ensureStudentDocumentsTable();
+      await ensureWfhQuotaRequestsTable();
 
       await query(`
         ALTER TABLE leave_requests
@@ -706,7 +715,8 @@ router.get(
       certRows,
       settings,
       studentDocuments,
-      weeklyAttendanceHoursResult
+      weeklyAttendanceHoursResult,
+      bonusWfhQuota
     ] = await Promise.all([
       query(
         `
@@ -840,7 +850,8 @@ router.get(
           AND attendance_date <= (NOW() AT TIME ZONE 'Asia/Jakarta')::date
         `,
         [studentId]
-      )
+      ),
+      getApprovedWfhBonusForStudent(studentId, monthValue)
     ]);
 
     const projects = researchRows.rows || [];
@@ -888,7 +899,6 @@ router.get(
     const totalCuti = Number(settings?.cuti?.maxSemesterDays || 3);
     const sisaCuti = Math.max(0, totalCuti - approvedLeaveCount);
 
-    const wfhQuota = Number(studentRow.wfh_quota || 0);
     const wfhUsed = (leaveRows.rows || []).filter(
       (item) =>
         String(item.status || "").trim().toLowerCase() === "disetujui" &&
@@ -898,7 +908,15 @@ router.get(
         item.periode_start <= monthBounds.endDate
     ).length;
 
-    const wfhRemaining = Math.max(0, wfhQuota - wfhUsed);
+    const wfhSummary = buildWfhQuotaSummary({
+      baseWfhQuota: studentRow.wfh_quota,
+      bonusWfhQuota,
+      wfhUsed
+    });
+    const baseWfhQuota = wfhSummary.baseWfhQuota;
+    const effectiveWfhQuota = wfhSummary.effectiveWfhQuota;
+    const wfhQuota = wfhSummary.wfhQuota;
+    const wfhRemaining = wfhSummary.wfhRemaining;
     const wfhQuotaSource = "student";
 
     const uploadedStudentDocumentCount = safeStudentDocuments.filter(
@@ -955,6 +973,14 @@ router.get(
         status: studentRow.status,
         studentStatus: studentRow.status,
         tipe: studentRow.tipe,
+        baseWfhQuota,
+        base_wfh_quota: baseWfhQuota,
+        bonusWfhQuota: wfhSummary.bonusWfhQuota,
+        bonus_wfh_quota: wfhSummary.bonusWfhQuota,
+        manualWfhQuota: baseWfhQuota,
+        manual_wfh_quota: baseWfhQuota,
+        effectiveWfhQuota,
+        effective_wfh_quota: effectiveWfhQuota,
         wfhQuota,
         wfh_quota: wfhQuota,
         wfhUsed,
@@ -992,10 +1018,13 @@ router.get(
         totalWfh: wfhQuota,
         usedWfh: wfhUsed,
         sisaWfh: wfhRemaining,
+        baseWfhQuota,
+        bonusWfhQuota: wfhSummary.bonusWfhQuota,
+        effectiveWfhQuota,
         wfhQuota,
         wfhUsed,
         wfhRemaining,
-        manualWfhQuota: wfhQuota,
+        manualWfhQuota: baseWfhQuota,
         mentorWfhQuota: null,
         wfhQuotaSource,
         dokSiapUnduh

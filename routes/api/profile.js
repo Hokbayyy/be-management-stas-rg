@@ -8,6 +8,12 @@ const fs = require("fs/promises");
 const path = require("path");
 const crypto = require("crypto");
 const { ensureStudentDocumentsTable, fetchStudentDocuments } = require("../../utils/studentDocuments");
+const {
+  buildWfhQuotaSummary,
+  ensureWfhQuotaRequestsTable,
+  getApprovedWfhBonusForStudent
+} = require("../../utils/wfhQuotaBonus");
+const { cleanupAlumniPicketData } = require("../../utils/picketService");
 
 const router = express.Router();
 
@@ -39,6 +45,7 @@ async function ensureProfileColumns() {
       `);
 
       await ensureStudentDocumentsTable();
+      await ensureWfhQuotaRequestsTable();
     })();
   }
 
@@ -193,29 +200,35 @@ function resolvePhotoUrl(req, value) {
 }
 
 function mapProfileRow(row, req) {
-  const wfhUsed = Number(row.wfh_used || 0);
-  const wfhQuota = Number(row.wfh_quota || 0);
-  const wfhRemaining = Math.max(0, wfhQuota - wfhUsed);
+  const wfhSummary = buildWfhQuotaSummary({
+    baseWfhQuota: row.wfh_quota,
+    bonusWfhQuota: row.bonus_wfh_quota,
+    wfhUsed: row.wfh_used
+  });
   const photoUrl = resolvePhotoUrl(req, row.photo_url);
 
   return {
     ...row,
     photo_url: photoUrl,
     photoUrl,
-    wfh_quota: wfhQuota,
-    wfhQuota,
-    manual_wfh_quota: wfhQuota,
-    manualWfhQuota: wfhQuota,
+    base_wfh_quota: wfhSummary.baseWfhQuota,
+    baseWfhQuota: wfhSummary.baseWfhQuota,
+    bonus_wfh_quota: wfhSummary.bonusWfhQuota,
+    bonusWfhQuota: wfhSummary.bonusWfhQuota,
+    wfh_quota: wfhSummary.wfhQuota,
+    wfhQuota: wfhSummary.wfhQuota,
+    manual_wfh_quota: wfhSummary.baseWfhQuota,
+    manualWfhQuota: wfhSummary.baseWfhQuota,
     mentor_wfh_quota: null,
     mentorWfhQuota: null,
-    effective_wfh_quota: wfhQuota,
-    effectiveWfhQuota: wfhQuota,
+    effective_wfh_quota: wfhSummary.effectiveWfhQuota,
+    effectiveWfhQuota: wfhSummary.effectiveWfhQuota,
     wfh_quota_source: "student",
     wfhQuotaSource: "student",
-    wfh_used: wfhUsed,
-    wfhUsed,
-    wfh_remaining: wfhRemaining,
-    wfhRemaining
+    wfh_used: wfhSummary.wfhUsed,
+    wfhUsed: wfhSummary.wfhUsed,
+    wfh_remaining: wfhSummary.wfhRemaining,
+    wfhRemaining: wfhSummary.wfhRemaining
   };
 }
 
@@ -485,7 +498,14 @@ router.get(
       });
     }
 
-    const mappedProfile = mapProfileRow(result.rows[0], req);
+    const targetMonth = monthBounds.startDate.slice(0, 7);
+    const bonusWfhQuota = result.rows[0].student_id
+      ? await getApprovedWfhBonusForStudent(result.rows[0].student_id, targetMonth)
+      : 0;
+    const mappedProfile = mapProfileRow(
+      { ...result.rows[0], bonus_wfh_quota: bonusWfhQuota },
+      req
+    );
     const studentDocuments = result.rows[0].student_id
       ? await fetchStudentDocuments(result.rows[0].student_id, result.rows[0].status)
       : [];
@@ -542,6 +562,8 @@ router.post(
           `,
           [student.id]
         );
+
+        await cleanupAlumniPicketData(student.id, query);
 
         await query(
           `

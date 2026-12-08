@@ -37,6 +37,12 @@ const {
   ensureSpecificStudentResearchRoles,
   invalidateSpecificStudentResearchRolesCache
 } = require("../../utils/studentResearchRoleResolver");
+const {
+  buildWfhQuotaSummary,
+  ensureWfhQuotaRequestsTable,
+  getApprovedWfhBonusForStudent,
+  getApprovedWfhBonusMap
+} = require("../../utils/wfhQuotaBonus");
 
 const router = express.Router();
 let ensureStudentColumnsPromise = null;
@@ -87,6 +93,7 @@ async function ensureStudentColumns() {
       `);
 
       await ensureStudentDocumentsTable();
+      await ensureWfhQuotaRequestsTable();
     })();
   }
 
@@ -530,9 +537,11 @@ function resolvePhotoUrl(req, value) {
 }
 
 function mapStudentRow(row, req) {
-  const wfhUsed = Number(row.wfh_used || 0);
-  const wfhQuota = Number(row.wfh_quota || 0);
-  const wfhRemaining = Math.max(0, wfhQuota - wfhUsed);
+  const wfhSummary = buildWfhQuotaSummary({
+    baseWfhQuota: row.wfh_quota,
+    bonusWfhQuota: row.bonus_wfh_quota,
+    wfhUsed: row.wfh_used
+  });
   const photoUrl = resolvePhotoUrl(req, row.photo_url || row.photoUrl);
   const researchProjectIds = Array.isArray(row.research_project_ids) ? row.research_project_ids : [];
   const researchMemberships = Array.isArray(row.research_memberships) ? row.research_memberships : [];
@@ -554,20 +563,24 @@ function mapStudentRow(row, req) {
     student_documents: studentDocuments,
     studentDocuments,
 
-    wfh_quota: wfhQuota,
-    wfhQuota,
-    manual_wfh_quota: wfhQuota,
-    manualWfhQuota: wfhQuota,
+    base_wfh_quota: wfhSummary.baseWfhQuota,
+    baseWfhQuota: wfhSummary.baseWfhQuota,
+    bonus_wfh_quota: wfhSummary.bonusWfhQuota,
+    bonusWfhQuota: wfhSummary.bonusWfhQuota,
+    wfh_quota: wfhSummary.wfhQuota,
+    wfhQuota: wfhSummary.wfhQuota,
+    manual_wfh_quota: wfhSummary.baseWfhQuota,
+    manualWfhQuota: wfhSummary.baseWfhQuota,
     mentor_wfh_quota: null,
     mentorWfhQuota: null,
-    effective_wfh_quota: wfhQuota,
-    effectiveWfhQuota: wfhQuota,
+    effective_wfh_quota: wfhSummary.effectiveWfhQuota,
+    effectiveWfhQuota: wfhSummary.effectiveWfhQuota,
     wfh_quota_source: "student",
     wfhQuotaSource: "student",
-    wfh_used: wfhUsed,
-    wfhUsed,
-    wfh_remaining: wfhRemaining,
-    wfhRemaining
+    wfh_used: wfhSummary.wfhUsed,
+    wfhUsed: wfhSummary.wfhUsed,
+    wfh_remaining: wfhSummary.wfhRemaining,
+    wfhRemaining: wfhSummary.wfhRemaining
   };
 }
 
@@ -684,10 +697,15 @@ router.get(
       params
     );
 
-    const documentsByStudent = await fetchStudentDocumentsMap(result.rows);
+    const targetMonth = monthBounds.startDate.slice(0, 7);
+    const [documentsByStudent, bonusByStudent] = await Promise.all([
+      fetchStudentDocumentsMap(result.rows),
+      getApprovedWfhBonusMap(result.rows.map((r) => r.id), targetMonth)
+    ]);
 
     res.json(result.rows.map((row) => mapStudentRow({
       ...row,
+      bonus_wfh_quota: bonusByStudent.get(row.id) || 0,
       student_documents: documentsByStudent.get(row.id) || []
     }, req)));
   })
@@ -773,10 +791,15 @@ router.get(
       return res.status(404).json({ message: "Mahasiswa tidak ditemukan." });
     }
 
-    const studentDocuments = await fetchStudentDocuments(studentId, result.rows[0].status);
+    const targetMonth = monthBounds.startDate.slice(0, 7);
+    const [studentDocuments, bonusWfhQuota] = await Promise.all([
+      fetchStudentDocuments(studentId, result.rows[0].status),
+      getApprovedWfhBonusForStudent(studentId, targetMonth)
+    ]);
 
     res.json(mapStudentRow({
       ...result.rows[0],
+      bonus_wfh_quota: bonusWfhQuota,
       student_documents: studentDocuments
     }, req));
   })
@@ -1141,7 +1164,7 @@ router.put(
 
       const isGraduating = previousStatus !== "Alumni" && status === "Alumni";
 
-      if (status === "Alumni" || status === "Lulus") {
+      if (status && status !== "Aktif") {
         await cleanupAlumniPicketData(studentId, client);
         await client.query(
           `

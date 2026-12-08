@@ -36,6 +36,20 @@ const PICKET_TASK_CAPACITY_INSUFFICIENT = "PICKET_TASK_CAPACITY_INSUFFICIENT";
 const PICKET_TASK_ALREADY_ASSIGNED = "PICKET_TASK_ALREADY_ASSIGNED";
 const PICKET_STUDENT_ALREADY_SCHEDULED = "PICKET_STUDENT_ALREADY_SCHEDULED";
 const PICKET_REPLACEMENT_DATE_UNAVAILABLE = "PICKET_REPLACEMENT_DATE_UNAVAILABLE";
+const ACTIVE_PICKET_STUDENT_TYPES = ["Magang", "Riset"];
+const ACTIVE_PICKET_STUDENT_SQL =
+  "s.status = 'Aktif' AND s.tipe IN ('Magang', 'Riset') AND u.is_active = TRUE";
+
+function isEligiblePicketStudent(student) {
+  if (!student) return false;
+  const status = String(student.status || "").trim();
+  const tipe = String(student.tipe || "").trim();
+  return (
+    status === "Aktif" &&
+    ACTIVE_PICKET_STUDENT_TYPES.includes(tipe) &&
+    student.is_active !== false
+  );
+}
 
 let ensureTablesPromise = null;
 
@@ -494,14 +508,150 @@ function chooseLeastLoadedPicketDay(dayIds, countsByDay, random = Math.random) {
   return candidates[Math.floor(random() * candidates.length)] ?? candidates[0] ?? null;
 }
 
-function buildRandomizedPicketDayAssignments(studentIds, dayIds, random = Math.random) {
+function toLookupMap(source) {
+  if (!source) return new Map();
+  if (source instanceof Map) return source;
+  return new Map(Object.entries(source));
+}
+
+function buildRandomizedPicketDayAssignments(
+  studentIds,
+  dayIds,
+  random = Math.random,
+  previousDayByStudent = null
+) {
   if (!Array.isArray(dayIds) || dayIds.length === 0) return [];
+  const uniqueDays = [...new Set(dayIds.map(Number))];
+  const prevMap = toLookupMap(previousDayByStudent);
   const randomizedStudents = shuffle(studentIds, random);
-  const randomizedDays = shuffle(dayIds, random);
-  return randomizedStudents.map((studentId, index) => ({
-    studentId,
-    dayId: randomizedDays[index % randomizedDays.length]
-  }));
+
+  if (prevMap.size === 0 || uniqueDays.length <= 1) {
+    const randomizedDays = shuffle(uniqueDays, random);
+    return randomizedStudents.map((studentId, index) => ({
+      studentId,
+      dayId: randomizedDays[index % randomizedDays.length]
+    }));
+  }
+
+  const prevCountByDay = new Map(uniqueDays.map((d) => [d, 0]));
+  for (const studentId of randomizedStudents) {
+    const prev = Number(prevMap.get(studentId));
+    if (prevCountByDay.has(prev)) {
+      prevCountByDay.set(prev, prevCountByDay.get(prev) + 1);
+    }
+  }
+
+  const baseCap = Math.floor(randomizedStudents.length / uniqueDays.length);
+  const extraSlots = randomizedStudents.length % uniqueDays.length;
+  const daysOrderedForExtra = shuffle(uniqueDays, random).sort(
+    (a, b) => prevCountByDay.get(a) - prevCountByDay.get(b)
+  );
+  const remainingCap = new Map(
+    daysOrderedForExtra.map((d, idx) => [d, baseCap + (idx < extraSlots ? 1 : 0)])
+  );
+
+  const orderedStudents = [...randomizedStudents].sort((a, b) => {
+    const ca = prevCountByDay.get(Number(prevMap.get(a))) || 0;
+    const cb = prevCountByDay.get(Number(prevMap.get(b))) || 0;
+    return cb - ca;
+  });
+
+  const assigned = [];
+  for (const studentId of orderedStudents) {
+    const rawPrev = prevMap.get(studentId);
+    const prevDay = rawPrev == null ? null : Number(rawPrev);
+    const eligibleDays = uniqueDays.filter(
+      (d) => remainingCap.get(d) > 0 && d !== prevDay
+    );
+
+    if (eligibleDays.length > 0) {
+      const maxRemaining = Math.max(...eligibleDays.map((d) => remainingCap.get(d)));
+      const topDays = eligibleDays.filter((d) => remainingCap.get(d) === maxRemaining);
+      const chosen = topDays[Math.floor(random() * topDays.length)] ?? topDays[0];
+      remainingCap.set(chosen, remainingCap.get(chosen) - 1);
+      assigned.push({ studentId, dayId: chosen, prevDay });
+      continue;
+    }
+
+    let swapped = false;
+    if (prevDay != null && remainingCap.get(prevDay) > 0) {
+      const swapCandidates = shuffle(
+        assigned.filter((item) => item.dayId !== prevDay && item.prevDay !== prevDay),
+        random
+      );
+      if (swapCandidates.length > 0) {
+        const target = swapCandidates[0];
+        const freedDay = target.dayId;
+        target.dayId = prevDay;
+        remainingCap.set(prevDay, remainingCap.get(prevDay) - 1);
+        assigned.push({ studentId, dayId: freedDay, prevDay });
+        swapped = true;
+      }
+    }
+
+    if (!swapped) {
+      const fallbackDays = uniqueDays.filter((d) => remainingCap.get(d) > 0);
+      const chosen = fallbackDays[0] ?? uniqueDays[0];
+      remainingCap.set(chosen, Math.max(0, (remainingCap.get(chosen) || 0) - 1));
+      assigned.push({ studentId, dayId: chosen, prevDay });
+    }
+  }
+
+  return assigned.map(({ studentId, dayId }) => ({ studentId, dayId }));
+}
+
+function assignNonRepeatingPicketTasks({
+  studentIds = [],
+  activeTasks = [],
+  alreadyAssignedTaskIds = new Set(),
+  previousTaskByStudent = null,
+  random = Math.random
+} = {}) {
+  if (studentIds.length === 0 || activeTasks.length === 0) return [];
+  const prevMap = toLookupMap(previousTaskByStudent);
+  const unassignedTasks = activeTasks.filter((pt) => !alreadyAssignedTaskIds.has(pt.id));
+  const poolTasks = [];
+
+  for (const task of shufflePicketTasks(unassignedTasks, random)) {
+    if (poolTasks.length >= studentIds.length) break;
+    poolTasks.push(task);
+  }
+  while (poolTasks.length < studentIds.length) {
+    for (const task of shufflePicketTasks(activeTasks, random)) {
+      if (poolTasks.length >= studentIds.length) break;
+      poolTasks.push(task);
+    }
+  }
+
+  const remaining = [...poolTasks];
+  const result = studentIds.map((studentId) => {
+    const prevTaskId = prevMap.get(studentId) || null;
+    let pickIndex = remaining.findIndex((task) => task.id !== prevTaskId);
+    if (pickIndex === -1) pickIndex = 0;
+    const [task] = remaining.splice(pickIndex, 1);
+    return { studentId, task, prevTaskId };
+  });
+
+  for (let i = 0; i < result.length; i += 1) {
+    if (!result[i].prevTaskId || result[i].task.id !== result[i].prevTaskId) continue;
+    const swapIdx = result.findIndex(
+      (other, j) =>
+        j !== i &&
+        other.task.id !== result[i].prevTaskId &&
+        result[i].task.id !== other.prevTaskId
+    );
+    if (swapIdx !== -1) {
+      const tmp = result[i].task;
+      result[i].task = result[swapIdx].task;
+      result[swapIdx].task = tmp;
+    } else if (activeTasks.length > 1) {
+      const usedNow = new Set([...alreadyAssignedTaskIds, ...result.map((r) => r.task.id)]);
+      const fresh = activeTasks.find((t) => !usedNow.has(t.id) && t.id !== result[i].prevTaskId);
+      if (fresh) result[i].task = fresh;
+    }
+  }
+
+  return result.map(({ studentId, task }) => ({ studentId, task }));
 }
 
 async function getFixedPicketDayConfig(executor = query) {
@@ -532,7 +682,7 @@ async function syncWeeklyScheduleFromFixedDays(executor = query) {
     FROM picket_student_days psd
     JOIN students s ON s.id = psd.student_id
     JOIN users u ON u.id = s.user_id
-    WHERE s.status = 'Aktif' AND u.is_active = TRUE
+    WHERE ${ACTIVE_PICKET_STUDENT_SQL}
     ORDER BY psd.day_id ASC, psd.student_id ASC
     `
   );
@@ -581,7 +731,7 @@ async function initializePicketStudentDays() {
         SELECT s.id, $2
         FROM students s
         JOIN users u ON u.id = s.user_id
-        WHERE s.id = $1 AND s.status = 'Aktif' AND u.is_active = TRUE
+        WHERE s.id = $1 AND ${ACTIVE_PICKET_STUDENT_SQL}
         ON CONFLICT (student_id) DO NOTHING
         `,
         [studentId, item.dayOfWeek]
@@ -615,8 +765,7 @@ async function initializePicketStudentDays() {
     JOIN students s ON s.id = history.student_id
     JOIN users u ON u.id = s.user_id
     WHERE history.rank_number = 1
-      AND s.status = 'Aktif'
-      AND u.is_active = TRUE
+      AND ${ACTIVE_PICKET_STUDENT_SQL}
     ON CONFLICT (student_id) DO NOTHING
     `,
     [dayIds]
@@ -629,11 +778,20 @@ async function initializePicketStudentDays() {
       FROM students s
       JOIN users u ON u.id = s.user_id
       LEFT JOIN picket_student_days psd ON psd.student_id = s.id
-      WHERE s.status = 'Aktif' AND u.is_active = TRUE AND psd.student_id IS NULL
+      WHERE ${ACTIVE_PICKET_STUDENT_SQL} AND psd.student_id IS NULL
       ORDER BY s.id ASC
       `
     ),
-    query("SELECT day_id, COUNT(*)::int AS total FROM picket_student_days GROUP BY day_id")
+    query(
+      `
+      SELECT psd.day_id, COUNT(*)::int AS total
+      FROM picket_student_days psd
+      JOIN students s ON s.id = psd.student_id
+      JOIN users u ON u.id = s.user_id
+      WHERE ${ACTIVE_PICKET_STUDENT_SQL}
+      GROUP BY psd.day_id
+      `
+    )
   ]);
   const countsByDay = new Map(countsResult.rows.map((row) => [Number(row.day_id), Number(row.total)]));
 
@@ -677,7 +835,7 @@ async function applyWeeklyScheduleToFixedDays(weeklySchedule, assignedBy, execut
       SELECT s.id, $2, CURRENT_DATE + 1, $3
       FROM students s
       JOIN users u ON u.id = s.user_id
-      WHERE s.id = $1 AND s.status = 'Aktif' AND u.is_active = TRUE
+      WHERE s.id = $1 AND ${ACTIVE_PICKET_STUDENT_SQL}
       ON CONFLICT (student_id)
       DO UPDATE SET day_id = EXCLUDED.day_id,
                     assigned_by = EXCLUDED.assigned_by,
@@ -716,7 +874,7 @@ async function applyWeeklyScheduleToFixedDays(weeklySchedule, assignedBy, execut
     FROM students s
     JOIN users u ON u.id = s.user_id
     LEFT JOIN picket_student_days psd ON psd.student_id = s.id
-    WHERE s.status = 'Aktif' AND u.is_active = TRUE
+    WHERE ${ACTIVE_PICKET_STUDENT_SQL}
     ORDER BY s.id ASC
     `
   );
@@ -1205,8 +1363,32 @@ async function deletePicketHoliday(id) {
 
 async function getPicketSettings() {
   await ensurePicketTables();
-  const result = await query("SELECT * FROM picket_settings WHERE id = $1 LIMIT 1", [DEFAULT_SETTINGS_ID]);
-  return mapSettings(result.rows[0]);
+  const [result, eligibleResult] = await Promise.all([
+    query("SELECT * FROM picket_settings WHERE id = $1 LIMIT 1", [DEFAULT_SETTINGS_ID]),
+    query(
+      `
+      SELECT s.id
+      FROM students s
+      JOIN users u ON u.id = s.user_id
+      WHERE ${ACTIVE_PICKET_STUDENT_SQL}
+      `
+    )
+  ]);
+  const settings = mapSettings(result.rows[0]);
+  const eligibleIds = new Set(eligibleResult.rows.map((row) => row.id));
+  const filteredWeeklySchedule = settings.weeklySchedule.map((item) => {
+    const studentIds = (item.studentIds || []).filter((id) => eligibleIds.has(id));
+    return {
+      ...item,
+      studentIds,
+      student_ids: studentIds
+    };
+  });
+  return {
+    ...settings,
+    weekly_schedule: filteredWeeklySchedule,
+    weeklySchedule: filteredWeeklySchedule
+  };
 }
 
 async function updatePicketSettings(payload = {}) {
@@ -1408,9 +1590,8 @@ async function listPicketStudentOptions() {
     JOIN users u ON u.id = s.user_id
     LEFT JOIN picket_student_days psd ON psd.student_id = s.id
     LEFT JOIN picket_days pd ON pd.id = psd.day_id
-    WHERE s.status = 'Aktif'
+    WHERE ${ACTIVE_PICKET_STUDENT_SQL}
       AND s.status NOT IN ('Alumni', 'Lulus')
-      AND u.is_active = TRUE
     ORDER BY u.name ASC
     `
   );
@@ -1440,7 +1621,7 @@ async function ensureStudentCanBeScheduled(studentId, executor = query) {
   const result = await runQuery(
     executor,
     `
-    SELECT s.id, s.status, u.is_active
+    SELECT s.id, s.status, s.tipe, u.is_active
     FROM students s
     LEFT JOIN users u ON u.id = s.user_id
     WHERE s.id = $1
@@ -1460,8 +1641,8 @@ async function ensureStudentCanBeScheduled(studentId, executor = query) {
     error.success = false;
     throw error;
   }
-  if (student.status !== "Aktif" || student.is_active !== true) {
-    const error = new Error("Mahasiswa tidak valid atau tidak aktif.");
+  if (!isEligiblePicketStudent(student) || student.is_active !== true) {
+    const error = new Error("Mahasiswa tidak valid atau tidak aktif (hanya Magang/Riset aktif).");
     error.statusCode = 400;
     throw error;
   }
@@ -1718,6 +1899,9 @@ async function listPicketSchedules({ date = null, studentId = null, dayId = null
     clauses.push(`psch.day_id = $${params.length}`);
   }
 
+  clauses.push(
+    `NOT (psch.status = 'Ditugaskan' AND psub.id IS NULL AND NOT (${ACTIVE_PICKET_STUDENT_SQL}))`
+  );
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   const result = await query(
     `
@@ -1967,8 +2151,7 @@ async function deletePicketSchedule(id) {
 async function isPicketManagerUser(userId) {
   await ensurePicketTables();
   const student = await resolveStudentRecord(userId);
-  if (!student) return false;
-  if (student.status === "Alumni" || student.status === "Lulus" || student.status !== "Aktif") {
+  if (!isEligiblePicketStudent(student)) {
     return false;
   }
 
@@ -1987,6 +2170,7 @@ async function listPicketManagers() {
     FROM picket_managers pm
     JOIN students s ON s.id = pm.student_id
     JOIN users u ON u.id = s.user_id
+    WHERE ${ACTIVE_PICKET_STUDENT_SQL}
     ORDER BY u.name ASC
     `
   );
@@ -2012,7 +2196,12 @@ async function replacePicketManagers(studentIds = [], createdBy = null) {
     await client.query("BEGIN");
     if (uniqueStudentIds.length > 0) {
       const studentCheck = await client.query(
-        "SELECT id, status FROM students WHERE id = ANY($1)",
+        `
+        SELECT s.id, s.status, s.tipe, u.is_active
+        FROM students s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.id = ANY($1)
+        `,
         [uniqueStudentIds]
       );
       const alumni = studentCheck.rows.find((s) => s.status === "Alumni" || s.status === "Lulus");
@@ -2022,9 +2211,9 @@ async function replacePicketManagers(studentIds = [], createdBy = null) {
         error.success = false;
         throw error;
       }
-      const nonActive = studentCheck.rows.find((s) => s.status !== "Aktif");
+      const nonActive = studentCheck.rows.find((s) => !isEligiblePicketStudent(s));
       if (nonActive) {
-        const error = new Error("PIC piket hanya boleh mahasiswa aktif.");
+        const error = new Error("PIC piket hanya boleh mahasiswa aktif Magang/Riset.");
         error.statusCode = 422;
         error.success = false;
         throw error;
@@ -2036,7 +2225,12 @@ async function replacePicketManagers(studentIds = [], createdBy = null) {
         `
         INSERT INTO picket_managers (student_id, created_by)
         SELECT $1, $2
-        WHERE EXISTS (SELECT 1 FROM students WHERE id = $1 AND status = 'Aktif')
+        WHERE EXISTS (
+          SELECT 1
+          FROM students s
+          JOIN users u ON u.id = s.user_id
+          WHERE s.id = $1 AND ${ACTIVE_PICKET_STUDENT_SQL}
+        )
         ON CONFLICT (student_id) DO NOTHING
         `,
         [studentId, createdBy]
@@ -2124,7 +2318,7 @@ async function listPicketStudentDays() {
     JOIN picket_days pd ON pd.id = psd.day_id
     JOIN students s ON s.id = psd.student_id
     JOIN users u ON u.id = s.user_id
-    WHERE s.status = 'Aktif' AND u.is_active = TRUE
+    WHERE ${ACTIVE_PICKET_STUDENT_SQL}
     ORDER BY psd.day_id ASC, u.name ASC
     `
   );
@@ -2142,7 +2336,7 @@ async function assignPicketDayForStudent({
   const studentResult = await runQuery(
     executor,
     `
-    SELECT s.id, s.status, u.is_active
+    SELECT s.id, s.status, s.tipe, u.is_active
     FROM students s
     JOIN users u ON u.id = s.user_id
     WHERE s.id = $1
@@ -2156,7 +2350,7 @@ async function assignPicketDayForStudent({
     error.statusCode = 404;
     throw error;
   }
-  if (student.status !== "Aktif" || student.is_active !== true) return null;
+  if (!isEligiblePicketStudent(student)) return null;
 
   await runQuery(executor, "SELECT pg_advisory_xact_lock(hashtext($1))", ["picket-student-day-assignment"]);
   const existing = await getPicketStudentDay(normalizedStudentId, executor);
@@ -2170,7 +2364,14 @@ async function assignPicketDayForStudent({
   }
   const countsResult = await runQuery(
     executor,
-    "SELECT day_id, COUNT(*)::int AS total FROM picket_student_days GROUP BY day_id"
+    `
+    SELECT psd.day_id, COUNT(*)::int AS total
+    FROM picket_student_days psd
+    JOIN students s ON s.id = psd.student_id
+    JOIN users u ON u.id = s.user_id
+    WHERE ${ACTIVE_PICKET_STUDENT_SQL}
+    GROUP BY psd.day_id
+    `
   );
   const countsByDay = new Map(countsResult.rows.map((row) => [Number(row.day_id), Number(row.total)]));
   const dayId = chooseLeastLoadedPicketDay(dayIds, countsByDay, random);
@@ -2266,42 +2467,75 @@ async function randomizePicketStudentDays({ assignedBy = null, random = Math.ran
     }
     const students = await client.query(
       `
-      SELECT s.id
+      SELECT s.id,
+             COALESCE(
+               psd.day_id,
+               (
+                 SELECT psch.day_id
+                 FROM picket_schedules psch
+                 WHERE psch.student_id = s.id
+                 ORDER BY psch.schedule_date DESC, psch.created_at DESC
+                 LIMIT 1
+               )
+             ) AS previous_day_id
       FROM students s
       JOIN users u ON u.id = s.user_id
-      WHERE s.status = 'Aktif'
-        AND s.status NOT IN ('Alumni', 'Lulus')
-        AND u.is_active = TRUE
+      LEFT JOIN picket_student_days psd ON psd.student_id = s.id
+      WHERE ${ACTIVE_PICKET_STUDENT_SQL}
       ORDER BY s.id ASC
       `
     );
+    const previousDayByStudent = new Map();
+    for (const row of students.rows) {
+      if (row.previous_day_id != null) {
+        previousDayByStudent.set(row.id, Number(row.previous_day_id));
+      }
+    }
     const assignments = buildRandomizedPicketDayAssignments(
       students.rows.map((student) => student.id),
       dayIds,
-      random
+      random,
+      previousDayByStudent
     );
+    await client.query("DELETE FROM picket_student_days");
     await client.query(
       `
-      DELETE FROM picket_student_days psd
-      USING students s, users u
-      WHERE s.id = psd.student_id
-        AND u.id = s.user_id
-        AND s.status = 'Aktif'
-        AND u.is_active = TRUE
-      `
-    );
-    await client.query(
-      `
-      DELETE FROM picket_student_days
-      WHERE student_id IN (
-        SELECT id FROM students WHERE status IN ('Alumni', 'Lulus') OR status != 'Aktif'
-      )
+      DELETE FROM picket_schedules
+      WHERE schedule_date >= CURRENT_DATE
+        AND status = 'Ditugaskan'
+        AND NOT EXISTS (
+          SELECT 1 FROM picket_submissions psub WHERE psub.schedule_id = picket_schedules.id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM students s
+          JOIN users u ON u.id = s.user_id
+          WHERE s.id = picket_schedules.student_id
+            AND ${ACTIVE_PICKET_STUDENT_SQL}
+        )
       `
     );
     for (const assignment of assignments) {
       await client.query(
         "INSERT INTO picket_student_days (student_id, day_id, effective_from, assigned_by) VALUES ($1, $2, CURRENT_DATE + 1, $3)",
         [assignment.studentId, assignment.dayId, assignedBy]
+      );
+      await client.query(
+        `
+        DELETE FROM picket_schedules
+        WHERE student_id = $1
+          AND schedule_date >= CURRENT_DATE + 1
+          AND EXTRACT(DOW FROM schedule_date)::smallint != $2
+          AND status = 'Ditugaskan'
+          AND NOT EXISTS (
+            SELECT 1 FROM picket_submissions psub WHERE psub.schedule_id = picket_schedules.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM picket_leave_requests plr
+            WHERE plr.replacement_schedule_id = picket_schedules.id
+              AND plr.status = 'Disetujui'
+          )
+        `,
+        [assignment.studentId, assignment.dayId]
       );
     }
     await syncWeeklyScheduleFromFixedDays(client);
@@ -2375,6 +2609,7 @@ async function fetchAssignmentsByDate(date, executor = query) {
       LIMIT 1
     ) approved_picket_leave ON TRUE
     WHERE pa.schedule_date = $1::date
+      AND NOT (pa.status = 'Ditugaskan' AND ps.id IS NULL AND NOT (${ACTIVE_PICKET_STUDENT_SQL}))
     ORDER BY u.name ASC
     `,
     [date]
@@ -2405,6 +2640,20 @@ async function reconcilePicketAssignmentsForDate({ date, generatedBy = null, exe
     await runQuery(client, "SELECT pg_advisory_xact_lock(hashtext($1))", ["picket-student-day-assignment"]);
     await lockPicketScheduleDates(client, [targetDate]);
     await ensurePicketDateIsNotHoliday(targetDate, client);
+    await runQuery(
+      client,
+      `
+      DELETE FROM picket_student_days psd
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM students s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.id = psd.student_id
+          AND ${ACTIVE_PICKET_STUDENT_SQL}
+      )
+      `
+    );
+
     const fixedStudents = await runQuery(
       client,
       `
@@ -2414,9 +2663,7 @@ async function reconcilePicketAssignmentsForDate({ date, generatedBy = null, exe
       JOIN users u ON u.id = s.user_id
       WHERE psd.day_id = $1
         AND psd.effective_from <= $2::date
-        AND s.status = 'Aktif'
-        AND s.status NOT IN ('Alumni', 'Lulus')
-        AND u.is_active = TRUE
+        AND ${ACTIVE_PICKET_STUDENT_SQL}
       ORDER BY psd.student_id ASC
       `,
       [dayOfWeek, targetDate]
@@ -2433,8 +2680,12 @@ async function reconcilePicketAssignmentsForDate({ date, generatedBy = null, exe
           SELECT 1 FROM picket_submissions psub WHERE psub.schedule_id = picket_schedules.id
         )
         AND (
-          student_id IN (
-            SELECT id FROM students WHERE status IN ('Alumni', 'Lulus') OR status != 'Aktif'
+          NOT EXISTS (
+            SELECT 1
+            FROM students s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.id = picket_schedules.student_id
+              AND ${ACTIVE_PICKET_STUDENT_SQL}
           )
           OR (
             NOT (student_id = ANY($2::text[]))
@@ -2507,25 +2758,36 @@ async function reconcilePicketAssignmentsForDate({ date, generatedBy = null, exe
         .map((row) => row.task_id)
         .filter(Boolean)
     );
-    const unassignedTasks = allActiveTasks.filter((pt) => !assignedTaskIdsOnDate.has(pt.id));
-    const shuffledUnassigned = shufflePicketTasks(unassignedTasks);
-
-    const assignedTasks = [];
-    // Priority 1: Ensure all distinct active task types are assigned first
-    for (const task of shuffledUnassigned) {
-      if (assignedTasks.length >= requiredTaskCount) break;
-      assignedTasks.push(task);
-    }
-
-    // Priority 2: If all task types are occupied and more students need tasks,
-    // distribute tasks randomly from the active pool, allowing 2 or more students to share tasks
-    while (assignedTasks.length < requiredTaskCount) {
-      const randomPool = shufflePicketTasks(allActiveTasks);
-      for (const task of randomPool) {
-        if (assignedTasks.length >= requiredTaskCount) break;
-        assignedTasks.push(task);
+    const orderedStudentsNeedingTasks = [
+      ...tasklessExistingSchedules.map((schedule) => schedule.student_id),
+      ...missingStudentIds
+    ];
+    const previousTaskByStudent = new Map();
+    if (orderedStudentsNeedingTasks.length > 0 && allActiveTasks.length > 1) {
+      const prevTaskResult = await runQuery(
+        client,
+        `
+        SELECT DISTINCT ON (student_id) student_id, task_id
+        FROM picket_schedules
+        WHERE student_id = ANY($1::text[])
+          AND schedule_date < $2::date
+          AND task_id IS NOT NULL
+        ORDER BY student_id, schedule_date DESC, created_at DESC
+        `,
+        [orderedStudentsNeedingTasks, targetDate]
+      );
+      for (const row of prevTaskResult.rows) {
+        previousTaskByStudent.set(row.student_id, row.task_id);
       }
     }
+
+    const taskAssignments = assignNonRepeatingPicketTasks({
+      studentIds: orderedStudentsNeedingTasks,
+      activeTasks: allActiveTasks,
+      alreadyAssignedTaskIds: assignedTaskIdsOnDate,
+      previousTaskByStudent
+    });
+    const assignedTasks = taskAssignments.map((item) => item.task);
 
     for (let index = 0; index < tasklessExistingSchedules.length; index += 1) {
       const schedule = tasklessExistingSchedules[index];
@@ -2735,14 +2997,17 @@ async function getPicketTodayForStudent(studentIdOrUserId, date = getJakartaDate
   if (!student) {
     return { assignment: null, fixedDay: null, fixed_day: null, holiday: null, isHoliday: false, is_holiday: false };
   }
-  if (student.status === "Alumni" || student.status === "Lulus") {
+  if (student.status === "Alumni" || student.status === "Lulus" || !isEligiblePicketStudent(student)) {
+    const isAlumni = student.status === "Alumni" || student.status === "Lulus";
     return {
       assignment: null,
       isExempt: true,
       is_exempt: true,
-      isAlumni: true,
-      is_alumni: true,
-      message: "Mahasiswa berstatus Alumni bebas tugas piket.",
+      isAlumni,
+      is_alumni: isAlumni,
+      message: isAlumni
+        ? "Mahasiswa berstatus Alumni bebas tugas piket."
+        : "Mahasiswa non-aktif tidak memiliki jadwal piket.",
       fixed_day: null,
       fixedDay: null,
       holiday: null,
@@ -3046,13 +3311,13 @@ async function cleanupAlumniPicketData(studentId, executor = query) {
 
 async function getPicketCheckoutRequirement(studentIdOrUserId, date = getJakartaDateIso()) {
   const student = await resolveStudentRecord(studentIdOrUserId);
-  if (student && (student.status === "Alumni" || student.status === "Lulus")) {
+  if (student && (student.status === "Alumni" || student.status === "Lulus" || !isEligiblePicketStudent(student))) {
     return {
       required: false,
       submitted: false,
       isExempt: true,
       is_exempt: true,
-      reason: "ALUMNI_EXEMPT",
+      reason: student.status === "Alumni" || student.status === "Lulus" ? "ALUMNI_EXEMPT" : "NON_ACTIVE_EXEMPT",
       assignment: null,
       holiday: null
     };
@@ -3096,6 +3361,12 @@ async function createPicketSubmission(payload = {}) {
   const student = await resolveStudentRecord(studentId);
   if (student && (student.status === "Alumni" || student.status === "Lulus")) {
     const error = new Error("Mahasiswa berstatus Alumni tidak dapat melakukan tugas piket.");
+    error.statusCode = 422;
+    error.success = false;
+    throw error;
+  }
+  if (!isEligiblePicketStudent(student)) {
+    const error = new Error("Hanya mahasiswa aktif Magang atau Riset yang dapat melakukan tugas piket.");
     error.statusCode = 422;
     error.success = false;
     throw error;
@@ -3844,7 +4115,10 @@ async function backfillApprovedPicketLeaveReplacements() {
     SELECT plr.id, plr.reviewed_by, plr.review_note
     FROM picket_leave_requests plr
     JOIN picket_schedules psch ON psch.id = plr.schedule_id
+    JOIN students s ON s.id = plr.student_id
+    JOIN users u ON u.id = s.user_id
     WHERE plr.status = 'Disetujui'
+      AND ${ACTIVE_PICKET_STUDENT_SQL}
       AND plr.replacement_schedule_id IS NULL
       AND plr.date >= $1::date
       AND psch.id NOT LIKE 'PKT-SCH-RPL%'
@@ -3881,12 +4155,14 @@ async function backfillApprovedPicketLeaveReplacements() {
 module.exports = {
   applyApprovedStudentLeaveToAssignment,
   applyEffectiveHolidayToAssignment,
+  assignNonRepeatingPicketTasks,
   assignPicketDayForStudent,
   backfillApprovedPicketLeaveReplacements,
   buildPicketCheckoutRequirement,
   buildRandomizedPicketDayAssignments,
   chooseLeastLoadedPicketDay,
   chooseRandomPicketTask,
+  isEligiblePicketStudent,
   shufflePicketTasks,
   cleanupAlumniPicketData,
   createPicketHoliday,

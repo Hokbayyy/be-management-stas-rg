@@ -12,6 +12,10 @@ const crypto = require("crypto");
 const { requireSafeId } = require("../../utils/securityValidation");
 const { getJakartaMonthBounds } = require("../../utils/jakartaWeek");
 const { syncStudentLeaveToPicket } = require("../../utils/picketService");
+const {
+  ensureWfhQuotaRequestsTable,
+  getApprovedWfhBonusForStudent
+} = require("../../utils/wfhQuotaBonus");
 
 const router = express.Router();
 
@@ -59,6 +63,8 @@ async function ensureLeaveColumns() {
         ADD CONSTRAINT leave_requests_jenis_pengajuan_check
           CHECK (jenis_pengajuan IN ('cuti', 'izin', 'sakit', 'wfh', 'tugas_luar'))
       `);
+
+      await ensureWfhQuotaRequestsTable();
     })();
   }
 
@@ -212,6 +218,18 @@ function mapLeaveRequestRow(row) {
     created_at: row.created_at || null,
     createdAt: row.created_at || null,
     student_photo_url: row.student_photo_url || null
+  };
+}
+
+async function getEffectiveWfhQuotaForDate(studentId, baseWfhQuota, referenceDate = null) {
+  const monthBounds = getJakartaMonthBounds(referenceDate ? new Date(referenceDate) : new Date());
+  const targetMonth = monthBounds.startDate.slice(0, 7);
+  const bonusWfhQuota = await getApprovedWfhBonusForStudent(studentId, targetMonth);
+  const base = Math.max(0, Number(baseWfhQuota || 0));
+  return {
+    baseWfhQuota: base,
+    bonusWfhQuota,
+    effectiveWfhQuota: base + bonusWfhQuota
   };
 }
 
@@ -469,7 +487,13 @@ router.post(
         });
       }
 
-      if (wfhQuota <= 0) {
+      const { effectiveWfhQuota } = await getEffectiveWfhQuotaForDate(
+        resolvedStudentId,
+        wfhQuota,
+        periodeStart
+      );
+
+      if (effectiveWfhQuota <= 0) {
         return res.status(400).json({
           message: "Anda tidak punya jatah WFH."
         });
@@ -477,7 +501,7 @@ router.post(
 
       const wfhUsed = await countApprovedWfhRequests(resolvedStudentId, periodeStart);
 
-      if (wfhUsed >= wfhQuota) {
+      if (wfhUsed >= effectiveWfhQuota) {
         return res.status(400).json({
           message: "Jatah WFH tidak mencukupi."
         });
@@ -773,10 +797,14 @@ router.patch(
       requestRow.jenis_pengajuan === "wfh" &&
       requestRow.counts_against_wfh_quota !== false
     ) {
-      const wfhQuota = Number(requestRow.wfh_quota || 0);
+      const { effectiveWfhQuota } = await getEffectiveWfhQuotaForDate(
+        requestRow.student_id,
+        requestRow.wfh_quota,
+        requestRow.periode_start
+      );
       const usedWfh = await countApprovedWfhRequests(requestRow.student_id, requestRow.periode_start, leaveRequestId);
 
-      if (wfhQuota <= 0 || usedWfh + 1 > wfhQuota) {
+      if (effectiveWfhQuota <= 0 || usedWfh + 1 > effectiveWfhQuota) {
         return res.status(400).json({
           message: "Jatah WFH tidak mencukupi."
         });
@@ -967,12 +995,16 @@ router.put(
       if (requestedDays !== 1) {
         return res.status(400).json({ message: "Pengajuan WFH hanya berlaku 1 hari." });
       }
-      const wfhQuota = Number(studentRow.wfh_quota || 0);
-      if (wfhQuota <= 0) {
+      const { effectiveWfhQuota } = await getEffectiveWfhQuotaForDate(
+        existing.student_id,
+        studentRow.wfh_quota,
+        finalStartDateStr
+      );
+      if (effectiveWfhQuota <= 0) {
         return res.status(400).json({ message: "Anda tidak punya jatah WFH." });
       }
       const wfhUsed = await countApprovedWfhRequests(existing.student_id, finalStartDateStr, leaveRequestId);
-      if (wfhUsed >= wfhQuota) {
+      if (wfhUsed >= effectiveWfhQuota) {
         return res.status(400).json({ message: "Jatah WFH tidak mencukupi." });
       }
     }

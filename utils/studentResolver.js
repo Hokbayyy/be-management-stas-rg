@@ -12,7 +12,7 @@ async function resolveStudentRecord(studentIdOrUserId, executor = query) {
 
   const result = await run(
     `
-    SELECT s.id, s.user_id, s.nim, s.status, u.name
+    SELECT s.id, s.user_id, s.nim, s.status, s.tipe, u.is_active, u.name
     FROM students s
     JOIN users u ON u.id = s.user_id
     WHERE s.id = $1 OR s.user_id = $1

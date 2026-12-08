@@ -473,9 +473,17 @@ async function createAttendanceAbsentLocks({ studentIds, date }) {
 }
 
 async function createWorkHoursUnder8Locks({ studentIds, date }) {
+  const settings = await getSettingsAsync();
+  const normalizedDate = normalizeHolidayDate(date);
+  const holiday = normalizedDate ? findNonWorkingDayForDate(settings, normalizedDate) : null;
+
+  if (holiday) {
+    return [];
+  }
+
   return createStudentAccessLocks({
     studentIds,
-    date,
+    date: normalizedDate || date,
     reason: ACCESS_LOCK_REASON_WORK_HOURS_UNDER_8
   });
 }
@@ -674,8 +682,11 @@ async function createOverduePicketSubmissionMissingLocksForStudent(studentId, re
     SELECT DISTINCT TO_CHAR(psch.schedule_date, 'YYYY-MM-DD') AS schedule_date_text
     FROM picket_schedules psch
     JOIN students s ON s.id = psch.student_id
+    JOIN users u ON u.id = s.user_id
     WHERE psch.student_id = $1
       AND s.status = 'Aktif'
+      AND s.tipe IN ('Magang', 'Riset')
+      AND u.is_active = TRUE
       AND psch.schedule_date < $2::date
       AND psch.status <> 'Selesai'
       AND NOT (psch.schedule_date = ANY($4::date[]))

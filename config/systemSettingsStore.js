@@ -58,6 +58,12 @@ const DEFAULT_SETTINGS = {
     autoCheckoutEnabled: true,
     autoCheckoutTime: "22:00",
     excludeHolidaysFromWorkdays: true,
+    allowHolidayOptionalCheckIn: true,
+    wfhBonusEnabled: true,
+    wfhBonusMinOvertimeHours: 3,
+    wfhBonusMinHolidayHours: 4,
+    wfhBonusMaxMonthlyDays: 3,
+    wfhBonusClaimWindowDays: 3,
     holidays: []
   },
   accessLocks: {
@@ -109,6 +115,17 @@ function mergeSettings(current, patch) {
     }
   }
 
+  const parsePositiveNumber = (val, fallback) => {
+    if (val === undefined || val === null || val === "") return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+  const parseNonNegativeInt = (val, fallback, min = 0) => {
+    if (val === undefined || val === null || val === "") return fallback;
+    const n = Math.floor(Number(val));
+    return Number.isFinite(n) && n >= min ? n : fallback;
+  };
+
   const mergedAttendanceRules = {
     ...currentAttendanceRules,
     ...sourceAttendanceRules,
@@ -121,6 +138,46 @@ function mergeSettings(current, patch) {
       /^\d{2}:\d{2}$/.test(sourceAttendanceRules.autoCheckoutTime.trim())
         ? sourceAttendanceRules.autoCheckoutTime.trim()
         : currentAttendanceRules.autoCheckoutTime || DEFAULT_SETTINGS.attendanceRules.autoCheckoutTime,
+    allowHolidayOptionalCheckIn:
+      typeof sourceAttendanceRules.allowHolidayOptionalCheckIn === "boolean"
+        ? sourceAttendanceRules.allowHolidayOptionalCheckIn
+        : currentAttendanceRules.allowHolidayOptionalCheckIn !== false,
+    wfhBonusEnabled:
+      typeof sourceAttendanceRules.wfhBonusEnabled === "boolean"
+        ? sourceAttendanceRules.wfhBonusEnabled
+        : currentAttendanceRules.wfhBonusEnabled !== false,
+    wfhBonusMinOvertimeHours: parsePositiveNumber(
+      sourceAttendanceRules.wfhBonusMinOvertimeHours,
+      parsePositiveNumber(
+        currentAttendanceRules.wfhBonusMinOvertimeHours,
+        DEFAULT_SETTINGS.attendanceRules.wfhBonusMinOvertimeHours
+      )
+    ),
+    wfhBonusMinHolidayHours: parsePositiveNumber(
+      sourceAttendanceRules.wfhBonusMinHolidayHours,
+      parsePositiveNumber(
+        currentAttendanceRules.wfhBonusMinHolidayHours,
+        DEFAULT_SETTINGS.attendanceRules.wfhBonusMinHolidayHours
+      )
+    ),
+    wfhBonusMaxMonthlyDays: parseNonNegativeInt(
+      sourceAttendanceRules.wfhBonusMaxMonthlyDays,
+      parseNonNegativeInt(
+        currentAttendanceRules.wfhBonusMaxMonthlyDays,
+        DEFAULT_SETTINGS.attendanceRules.wfhBonusMaxMonthlyDays,
+        0
+      ),
+      0
+    ),
+    wfhBonusClaimWindowDays: parseNonNegativeInt(
+      sourceAttendanceRules.wfhBonusClaimWindowDays,
+      parseNonNegativeInt(
+        currentAttendanceRules.wfhBonusClaimWindowDays,
+        DEFAULT_SETTINGS.attendanceRules.wfhBonusClaimWindowDays,
+        1
+      ),
+      1
+    ),
     holidays
   };
 

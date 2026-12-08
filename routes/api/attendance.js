@@ -52,6 +52,10 @@ const {
   buildGpsValidationError,
   evaluateAttendanceGps
 } = require("../../utils/gpsValidation");
+const {
+  computeSessionWorkMetrics,
+  getWfhBonusRules
+} = require("../../utils/wfhQuotaBonus");
 
 const router = express.Router();
 
@@ -135,17 +139,25 @@ function roundHours(value) {
 
 function getAttendanceRules(settings) {
   const holidayRules = getHolidayRules(settings);
+  const wfhBonusRules = getWfhBonusRules(settings);
 
   return {
     risetMinWeeklyHours: normalizeRisetWeeklyMinHours(
       settings.attendanceRules?.risetMinWeeklyHours
     ),
     risetTargetWeeklyHours: Number(settings.attendanceRules?.risetTargetWeeklyHours || 6),
+    magangDailyHours: Number(settings.attendanceRules?.magangDailyHours || 9),
     magangMinCheckoutHours: Number(settings.attendanceRules?.magangMinCheckoutHours || 8),
     earlyCheckoutWarning: Boolean(settings.attendanceRules?.earlyCheckoutWarning ?? true),
     autoCheckoutEnabled: Boolean(settings.attendanceRules?.autoCheckoutEnabled ?? true),
     autoCheckoutTime: String(settings.attendanceRules?.autoCheckoutTime || "22:00"),
     excludeHolidaysFromWorkdays: holidayRules.excludeHolidaysFromWorkdays,
+    allowHolidayOptionalCheckIn: wfhBonusRules.allowHolidayOptionalCheckIn,
+    wfhBonusEnabled: wfhBonusRules.wfhBonusEnabled,
+    wfhBonusMinOvertimeHours: wfhBonusRules.wfhBonusMinOvertimeHours,
+    wfhBonusMinHolidayHours: wfhBonusRules.wfhBonusMinHolidayHours,
+    wfhBonusMaxMonthlyDays: wfhBonusRules.wfhBonusMaxMonthlyDays,
+    wfhBonusClaimWindowDays: wfhBonusRules.wfhBonusClaimWindowDays,
     holidays: holidayRules.holidays
   };
 }
@@ -528,10 +540,11 @@ router.post(
     await ensureAttendanceColumns();
 
     const settings = await getSettingsAsync();
+    const attendanceRules = getAttendanceRules(settings);
     const todayIso = getJakartaDateIso();
     const todayHoliday = findNonWorkingDayForDate(settings, todayIso);
 
-    if (todayHoliday) {
+    if (todayHoliday && !attendanceRules.allowHolidayOptionalCheckIn) {
       return res.status(409).json({
         message: `Hari ini libur (${todayHoliday.name}). Absensi tidak wajib dan tidak dihitung tidak hadir.`,
         code: "HOLIDAY_CHECKIN_BLOCKED",
@@ -618,13 +631,20 @@ router.post(
       );
     }
 
+    const finalRecordId = todayRecord.rowCount > 0 ? todayRecord.rows[0].id : recordId;
+
     res.status(201).json({
       message: remoteInfo.isTugasLuar
         ? "Check-in Tugas Luar Kampus berhasil."
         : remoteInfo.isWfh
         ? "Check-in WFH berhasil."
+        : todayHoliday
+        ? `Check-in opsional hari libur (${todayHoliday.name}) berhasil.`
         : "Check-in berhasil.",
       accepted: true,
+      attendanceRecordId: finalRecordId,
+      isHoliday: Boolean(todayHoliday),
+      holidayToday: todayHoliday,
       isWfh: remoteInfo.isWfh,
       isTugasLuar: remoteInfo.isTugasLuar,
       status: attendanceStatus,
@@ -798,11 +818,17 @@ router.post(
       return res.status(checkoutGpsEvaluation.statusCode).json(checkoutGpsEvaluation.errorBody);
     }
 
+    const todayHoliday = findNonWorkingDayForDate(settings, todayIso);
+    const isHolidayToday = Boolean(todayHoliday);
     const durationHoursValue = calculateDurationHours(todayRecord.rows[0].check_in_at);
     const durationHours = roundHours(durationHoursValue);
     const requiredHours = attendanceRules.magangMinCheckoutHours;
+    const overtimeHours = isHolidayToday
+      ? 0
+      : roundHours(Math.max(0, durationHours - requiredHours));
 
     const isUnderMinMagangCheckout =
+      !isHolidayToday &&
       normalizeStudentType(student.tipe) === "magang" &&
       durationHoursValue < requiredHours;
     const isEarlyMagangCheckout =
@@ -857,7 +883,14 @@ router.post(
     }
 
     res.json({
-      message: "Check-out berhasil.",
+      message: isHolidayToday
+        ? `Check-out hari libur (${todayHoliday.name}) berhasil.`
+        : "Check-out berhasil.",
+      attendanceRecordId: todayRecord.rows[0].id,
+      isHoliday: isHolidayToday,
+      holidayToday: todayHoliday,
+      durationHours,
+      overtimeHours,
       ...(checkoutGpsEvaluation
         ? {
             accuracyMeters: checkoutGpsEvaluation.accuracyMeters,
@@ -1719,6 +1752,15 @@ router.get(
               ? leaveMap.get(todayIso) || "Cuti"
               : "Belum Check-in";
 
+    const todayWorkMetrics = todayAttendance?.check_in_at
+      ? computeSessionWorkMetrics({
+          checkInAt: todayAttendance.check_in_at,
+          checkOutAt: todayAttendance.check_out_at || new Date(),
+          isHoliday: Boolean(todayHoliday),
+          regularWorkHours: attendanceRules.magangMinCheckoutHours
+        })
+      : { totalWorkHours: 0, overtimeHours: 0 };
+
     res.json({
       month: monthValue,
       student: {
@@ -1760,6 +1802,8 @@ router.get(
         { name: "Libur", value: summary.libur, color: "#94A3B8" }
       ],
       today: {
+        attendanceRecordId: todayAttendance?.id || null,
+        isHoliday: Boolean(todayHoliday),
         checkIn: todayAttendance?.check_in_at
           ? new Date(todayAttendance.check_in_at).toLocaleTimeString("id-ID", {
               hour: "2-digit",
@@ -1778,6 +1822,8 @@ router.get(
           : "--:--",
         checkInAt: todayAttendance?.check_in_at || null,
         checkOutAt: todayAttendance?.check_out_at || null,
+        durationHours: todayWorkMetrics.totalWorkHours,
+        overtimeHours: todayWorkMetrics.overtimeHours,
         status: todayStatus,
         autoCheckout: Boolean(todayAttendance?.auto_checkout),
         checkoutSource: todayAttendance?.checkout_source || null,
