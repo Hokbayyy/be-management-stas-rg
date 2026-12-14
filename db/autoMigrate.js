@@ -111,6 +111,8 @@ async function autoMigrateDatabase(clientOrPool = pool, { log = console.log, sil
     await ensureResearchChatTables(clientOrPool);
     const { ensurePushTables } = require("../utils/webPushService");
     await ensurePushTables();
+    const { ensureWfhQuotaRequestsTable } = require("../utils/wfhQuotaRequests");
+    await ensureWfhQuotaRequestsTable(clientOrPool);
   } catch (err) {
     // ignore
   }

@@ -4,12 +4,13 @@ async function getWfhStudentSettings() {
   const result = await db.query(`
     SELECT
       s.nim,
+      s.tipe AS "studentType",
       u.name AS "studentName",
       COALESCE(s.wfh_quota, 0) AS "wfhQuota",
       true AS "hasSetting"
     FROM students s
     JOIN users u ON u.id = s.user_id
-    WHERE s.tipe = 'Magang' AND s.status NOT IN ('Alumni', 'Mengundurkan Diri')
+    WHERE s.status NOT IN ('Alumni', 'Mengundurkan Diri')
     ORDER BY u.name ASC
     LIMIT 1000
   `);
@@ -21,10 +22,11 @@ async function getDistinctStudents() {
   const result = await db.query(`
     SELECT
       s.nim,
+      s.tipe AS "studentType",
       u.name AS "studentName"
     FROM students s
     JOIN users u ON u.id = s.user_id
-    WHERE s.tipe = 'Magang' AND s.status NOT IN ('Alumni', 'Mengundurkan Diri')
+    WHERE s.status NOT IN ('Alumni', 'Mengundurkan Diri')
     ORDER BY u.name ASC
     LIMIT 1000
   `);

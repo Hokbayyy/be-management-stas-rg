@@ -12,24 +12,24 @@ const crypto = require("crypto");
 const { requireSafeId } = require("../../utils/securityValidation");
 const { getJakartaMonthBounds } = require("../../utils/jakartaWeek");
 const { syncStudentLeaveToPicket } = require("../../utils/picketService");
+const {
+  pickLeaveAttachment,
+  saveUploadedAttachment,
+  removeUploadedAttachment
+} = require("../../utils/leaveAttachmentStorage");
 
 const router = express.Router();
 
-const LEAVE_REQUEST_UPLOAD_DIR = path.join(
-  __dirname,
-  "../../public/uploads/leave-requests"
-);
+function saveLeaveAttachment(fileDataUrl, originalFileName) {
+  return saveUploadedAttachment(fileDataUrl, originalFileName, {
+    subdir: "leave-requests",
+    fallbackBase: "lampiran-cuti"
+  });
+}
 
-const MAX_LEAVE_ATTACHMENT_SIZE = 10 * 1024 * 1024;
-
-const ALLOWED_LEAVE_ATTACHMENT_TYPES = {
-  "application/pdf": ".pdf",
-  "application/msword": ".doc",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-  "image/png": ".png",
-  "image/jpeg": ".jpg",
-  "image/jpg": ".jpg"
-};
+function removeLeaveAttachment(fileUrl) {
+  return removeUploadedAttachment(fileUrl, "leave-requests");
+}
 
 let ensureLeaveColumnsPromise = null;
 
@@ -87,115 +87,6 @@ function parseDateOnly(value) {
 function inclusiveDays(startDate, endDate) {
   const diffMs = endDate.getTime() - startDate.getTime();
   return Math.floor(diffMs / (1000 * 60 * 60 * 24)) + 1;
-}
-
-function sanitizeFilenameBase(name) {
-  return (
-    String(name || "lampiran-cuti")
-      .replace(/\.[^/.]+$/, "")
-      .replace(/[^a-zA-Z0-9-_]/g, "-")
-      .replace(/-+/g, "-")
-      .replace(/^-|-$/g, "")
-      .toLowerCase() || "lampiran-cuti"
-  );
-}
-
-function pickLeaveAttachment(body) {
-  const candidates = [
-    { dataUrl: body?.fileDataUrl, name: body?.fileName },
-    { dataUrl: body?.attachmentDataUrl, name: body?.attachmentName },
-    { dataUrl: body?.buktiPendukungDataUrl, name: body?.buktiPendukungName },
-    { dataUrl: body?.lampiranDataUrl, name: body?.lampiranName }
-  ];
-
-  return candidates.find(
-    (item) => typeof item.dataUrl === "string" && item.dataUrl.trim()
-  ) || null;
-}
-
-async function saveLeaveAttachment(fileDataUrl, originalFileName) {
-  const match = String(fileDataUrl || "").match(/^data:([^;]+);base64,(.+)$/);
-
-  if (!match) {
-    const error = new Error("Format lampiran tidak valid. Gunakan data URL base64.");
-    error.statusCode = 400;
-    throw error;
-  }
-
-  const mimeType = match[1];
-  const base64Payload = match[2].replace(/\s/g, "");
-  const extension = ALLOWED_LEAVE_ATTACHMENT_TYPES[mimeType];
-
-  if (!extension) {
-    const error = new Error("Tipe lampiran harus PDF, DOC, DOCX, PNG, atau JPG.");
-    error.statusCode = 400;
-    throw error;
-  }
-
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64Payload) || base64Payload.length % 4 !== 0) {
-    const error = new Error("Lampiran base64 tidak valid.");
-    error.statusCode = 400;
-    throw error;
-  }
-
-  let buffer;
-
-  try {
-    buffer = Buffer.from(base64Payload, "base64");
-  } catch {
-    const error = new Error("Lampiran base64 tidak valid.");
-    error.statusCode = 400;
-    throw error;
-  }
-
-  if (!buffer || buffer.length === 0) {
-    const error = new Error("Lampiran kosong tidak dapat diunggah.");
-    error.statusCode = 400;
-    throw error;
-  }
-
-  if (buffer.length > MAX_LEAVE_ATTACHMENT_SIZE) {
-    const error = new Error("Ukuran lampiran maksimal 10 MB.");
-    error.statusCode = 400;
-    throw error;
-  }
-
-  await fs.mkdir(LEAVE_REQUEST_UPLOAD_DIR, { recursive: true });
-
-  const baseName = sanitizeFilenameBase(originalFileName);
-  const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${baseName}${extension}`;
-
-  await fs.writeFile(path.join(LEAVE_REQUEST_UPLOAD_DIR, fileName), buffer);
-
-  return {
-    fileUrl: `/uploads/leave-requests/${fileName}`,
-    fileName: originalFileName || `${baseName}${extension}`,
-    fileSize: buffer.length
-  };
-}
-
-function resolveLeaveAttachmentPath(fileUrl) {
-  const normalizedUrl = String(fileUrl || "").trim();
-
-  if (!normalizedUrl.startsWith("/uploads/leave-requests/")) {
-    return null;
-  }
-
-  return path.join(LEAVE_REQUEST_UPLOAD_DIR, path.basename(normalizedUrl));
-}
-
-async function removeLeaveAttachment(fileUrl) {
-  const targetPath = resolveLeaveAttachmentPath(fileUrl);
-
-  if (!targetPath) return;
-
-  try {
-    await fs.unlink(targetPath);
-  } catch (error) {
-    if (error?.code !== "ENOENT") {
-      throw error;
-    }
-  }
 }
 
 function mapLeaveRequestRow(row) {
@@ -456,7 +347,7 @@ router.post(
     const isRisetStudent = String(studentType || "").trim().toLowerCase() === "riset";
     const wfhQuota = Number(studentRow.wfh_quota || 0);
 
-    if (isRisetStudent && (jenisPengajuan === "cuti" || jenisPengajuan === "wfh")) {
+    if (isRisetStudent && jenisPengajuan === "cuti") {
       return res.status(400).json({
         message: "Mahasiswa Riset hanya dapat mengajukan izin, sakit, atau tugas luar."
       });
@@ -957,7 +848,7 @@ router.put(
     const studentRow = studentResult.rows[0] || {};
     const isRisetStudent = String(studentRow.tipe || "").trim().toLowerCase() === "riset";
 
-    if (isRisetStudent && (jenisPengajuan === "cuti" || jenisPengajuan === "wfh")) {
+    if (isRisetStudent && jenisPengajuan === "cuti") {
       return res.status(400).json({
         message: "Mahasiswa Riset hanya dapat mengajukan izin, sakit, atau tugas luar."
       });
