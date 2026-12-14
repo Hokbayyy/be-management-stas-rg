@@ -1238,7 +1238,7 @@ router.put(
 
       await client.query("COMMIT");
 
-      if (hasResearchSelections) {
+      if (hasResearchSelections || isGraduating) {
         await healStudentFinalActivityCases(studentId).catch(() => null);
       }
 

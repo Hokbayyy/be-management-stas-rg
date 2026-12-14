@@ -5,6 +5,7 @@ const { PDFDocument, StandardFonts, rgb } = require("pdf-lib");
 const { pool } = require("../db/pool");
 const { requireSafeId, requireEnum, parseBoundedLimit, parseBoundedOffset } = require("./securityValidation");
 const { buildStudentKey } = require("./documentCenterIdentity");
+const { formatIndonesianDate } = require("./jakartaWeek");
 const {
   STAGING_ROOT,
   buildStagingFilePath,
@@ -28,7 +29,7 @@ const PAGE_WIDTH = 842.25;
 const PAGE_HEIGHT = 595.5;
 const MAX_TEMPLATE_PDF_BYTES = 8 * 1024 * 1024;
 const TEMPLATE_KEYS = ["certificate_completed_internship", "certificate_completed_research", "completion_letter_completed_internship"];
-const MONTHS_ID = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+const CERTIFICATE_LAYOUT_VERSION = 2;
 const BUILTIN_TEMPLATE_FILES = {
   certificate_completed_internship: "certificate-completed-internship.pdf",
   certificate_completed_research: "certificate-completed-research.pdf",
@@ -52,7 +53,7 @@ const PRESETS = {
     layout: {
       number: { x: 126, y: 286, width: 150, fontSize: 12 },
       name: { x: 280, y: 182, width: 520, fontSize: 25, minFontSize: 14 },
-      paragraph: { x: 420, y: 318, width: 373, fontSize: 17, minFontSize: 12, lineHeight: 24, maxLines: 4 },
+      paragraph: { x: 420, y: 318, width: 373, fontSize: 17, minFontSize: 11, lineHeight: 24, maxLines: 6 },
       date: { x: 264, y: 427, width: 170, fontSize: 14 },
       signerPosition: { x: 150, y: 444, width: 260, fontSize: 10 },
       signerName: { x: 150, y: 518, width: 300, fontSize: 9 },
@@ -66,7 +67,7 @@ const PRESETS = {
     layout: {
       number: { x: 126, y: 286, width: 150, fontSize: 12 },
       name: { x: 280, y: 182, width: 520, fontSize: 25, minFontSize: 14 },
-      paragraph: { x: 420, y: 318, width: 373, fontSize: 17, minFontSize: 12, lineHeight: 24, maxLines: 4 },
+      paragraph: { x: 420, y: 318, width: 373, fontSize: 17, minFontSize: 11, lineHeight: 24, maxLines: 6 },
       date: { x: 264, y: 427, width: 170, fontSize: 14 },
       signerPosition: { x: 150, y: 444, width: 260, fontSize: 10 },
       signerName: { x: 150, y: 518, width: 300, fontSize: 9 },
@@ -459,10 +460,78 @@ function buildParagraphSegments(data) {
 }
 
 function formatDateId(value) {
-  if (!value) return "";
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return `${date.getDate()} ${MONTHS_ID[date.getMonth()]} ${date.getFullYear()}`;
+  return formatIndonesianDate(value, { fallbackToRaw: true });
+}
+
+function resolveParagraphLineHeight(paragraph, fontSize, lineCount) {
+  if (lineCount <= 4 && fontSize >= 14) {
+    return paragraph.lineHeight;
+  }
+  const proportional = Math.round(paragraph.lineHeight * (fontSize / paragraph.fontSize));
+  return Math.max(Math.ceil(fontSize * 1.35), Math.min(paragraph.lineHeight, proportional));
+}
+
+function paragraphFits(lines, fonts, size, paragraph) {
+  return lines.length <= paragraph.maxLines &&
+    lines.every((line) => measureSegments(line, fonts, size) <= paragraph.width);
+}
+
+function layoutCertificateParagraph(data, paragraph, fonts) {
+  const minFontSize = Number(paragraph.minFontSize || 11);
+  let fontSize = paragraph.fontSize;
+  let lines = wrapRichSegments(buildParagraphSegments(data), fonts, fontSize, paragraph.width);
+
+  while (!paragraphFits(lines, fonts, fontSize, paragraph) && fontSize > minFontSize) {
+    fontSize = Math.max(minFontSize, fontSize - 0.5);
+    lines = wrapRichSegments(buildParagraphSegments(data), fonts, fontSize, paragraph.width);
+  }
+
+  // If even at minFontSize the full title overflows maxLines, shorten ONLY projectTitle
+  // rather than slicing wrapped lines (which previously dropped the period/dates at the end).
+  if (!paragraphFits(lines, fonts, fontSize, paragraph)) {
+    const rawTitle = String(data.projectTitle || "proyek/kegiatan").trim() || "proyek/kegiatan";
+    const words = rawTitle.split(/\s+/).filter(Boolean);
+    let fittedLines = null;
+
+    for (let wordCount = words.length - 1; wordCount >= 1; wordCount -= 1) {
+      const candidateTitle = `${words.slice(0, wordCount).join(" ")}...`;
+      const candidateLines = wrapRichSegments(
+        buildParagraphSegments({ ...data, projectTitle: candidateTitle }),
+        fonts,
+        fontSize,
+        paragraph.width
+      );
+      if (paragraphFits(candidateLines, fonts, fontSize, paragraph)) {
+        fittedLines = candidateLines;
+        break;
+      }
+    }
+
+    if (!fittedLines) {
+      let clippedTitle = rawTitle;
+      while (clippedTitle.length > 8) {
+        clippedTitle = clippedTitle.slice(0, -1).trimEnd();
+        const candidateLines = wrapRichSegments(
+          buildParagraphSegments({ ...data, projectTitle: `${clippedTitle}...` }),
+          fonts,
+          fontSize,
+          paragraph.width
+        );
+        if (paragraphFits(candidateLines, fonts, fontSize, paragraph)) {
+          fittedLines = candidateLines;
+          break;
+        }
+      }
+    }
+
+    lines = fittedLines || lines.slice(0, paragraph.maxLines);
+  }
+
+  return {
+    fontSize,
+    lineHeight: resolveParagraphLineHeight(paragraph, fontSize, lines.length),
+    lines
+  };
 }
 
 function fitTextWithEllipsis(text, font, size, maxWidth) {
@@ -493,24 +562,10 @@ async function renderCertificatePdf({ backgroundBytes, templateKey, data, docume
   drawCenteredText(page, name, layout.name, bold, nameSize);
 
   const paragraph = layout.paragraph;
-  let paragraphSize = paragraph.fontSize;
-  let lines = wrapRichSegments(buildParagraphSegments(data), fonts, paragraphSize, paragraph.width);
-  while ((lines.length > paragraph.maxLines || lines.some((line) => measureSegments(line, fonts, paragraphSize) > paragraph.width)) && paragraphSize > paragraph.minFontSize) {
-    paragraphSize -= 1;
-    lines = wrapRichSegments(buildParagraphSegments(data), fonts, paragraphSize, paragraph.width);
-  }
-  if (lines.length > paragraph.maxLines || lines.some((line) => measureSegments(line, fonts, paragraphSize) > paragraph.width)) {
-    const compactData = {
-      ...data,
-      projectTitle: String(data.projectTitle || "proyek/kegiatan").slice(0, 80),
-      projectRole: resolveCertificateRole(data.projectRole, data.activityType, data.projectTitle).slice(0, 40),
-      periodLabel: String(data.periodLabel || "-").slice(0, 60)
-    };
-    lines = wrapRichSegments(buildParagraphSegments(compactData), fonts, paragraphSize, paragraph.width).slice(0, paragraph.maxLines);
-  }
+  const { fontSize: paragraphSize, lineHeight: paragraphLineHeight, lines } = layoutCertificateParagraph(data, paragraph, fonts);
   lines.forEach((line, index) => {
     let x = paragraph.x;
-    const y = topY(paragraph.y + index * paragraph.lineHeight, paragraphSize);
+    const y = topY(paragraph.y + index * paragraphLineHeight, paragraphSize);
     for (const segment of line) {
       const font = segment.bold ? bold : regular;
       page.drawText(segment.text, { x, y, size: paragraphSize, font, color: rgb(0, 0, 0) });
@@ -734,14 +789,14 @@ async function generateCertificateDraft({ id, authUser, ip }) {
                LIMIT 1
              ) AS rm_peran,
              (
-               SELECT TO_CHAR(rm.bergabung, 'YYYY-MM-DD')
+               SELECT TO_CHAR(COALESCE(rm.bergabung, s.bergabung), 'YYYY-MM-DD')
                FROM students s
-               JOIN research_memberships rm
+               LEFT JOIN research_memberships rm
                  ON rm.user_id = s.user_id
                 AND (rm.project_id = cp.legacy_project_id OR cp.legacy_project_id IS NULL)
                 AND LOWER(COALESCE(rm.member_type, 'mahasiswa')) = 'mahasiswa'
                WHERE s.id = c.legacy_student_id
-               ORDER BY CASE WHEN rm.project_id = cp.legacy_project_id THEN 0 ELSE 1 END, rm.id ASC
+               ORDER BY CASE WHEN rm.project_id = cp.legacy_project_id THEN 0 ELSE 1 END, rm.id ASC NULLS LAST
                LIMIT 1
              ) AS resolved_joined_at,
              (
@@ -876,6 +931,7 @@ async function generateCertificateDraft({ id, authUser, ip }) {
     }
     const versionSnapshot = {
       generator: "certificate_template_v1",
+      certificateLayoutVersion: CERTIFICATE_LAYOUT_VERSION,
       template: {
         id: template.id,
         key: template.template_key,
@@ -1062,13 +1118,26 @@ async function renderPublishedCertificateVersion({ client, document, documentNum
       documentNumber,
       issuedAt
     });
-    return { pdfBuffer, templateVersionId: template.version_id || null, signer: signerSnapshot(), snapshotData: { ...snapshot, certificateData: certData, publishedDocumentNumber: documentNumber, publishedAt: issuedAt } };
+    return {
+      pdfBuffer,
+      templateVersionId: template.version_id || null,
+      signer: signerSnapshot(),
+      snapshotData: {
+        ...snapshot,
+        certificateLayoutVersion: CERTIFICATE_LAYOUT_VERSION,
+        certificateData: certData,
+        publishedDocumentNumber: documentNumber,
+        publishedAt: issuedAt
+      }
+    };
   } finally {
     await opened.close();
   }
 }
 
 module.exports = {
+  CERTIFICATE_LAYOUT_VERSION,
+  PRESETS,
   listTemplates,
   detailTemplate,
   uploadTemplateVersion,
@@ -1076,6 +1145,11 @@ module.exports = {
   previewTemplate,
   generateCertificateDraft,
   buildCertificateData,
+  buildParagraphSegments,
+  formatDateId,
+  periodLabel,
+  layoutCertificateParagraph,
+  renderCertificatePdf,
   resolveCertificateRole,
   renderPublishedCertificateVersion
 };

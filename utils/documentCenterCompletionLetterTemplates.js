@@ -5,6 +5,7 @@ const { PDFDocument, StandardFonts, rgb } = require("pdf-lib");
 const { pool } = require("../db/pool");
 const { requireSafeId } = require("./securityValidation");
 const { buildStudentKey } = require("./documentCenterIdentity");
+const { formatIndonesianDate, getJakartaDateIso } = require("./jakartaWeek");
 const {
   STAGING_ROOT,
   buildStagingFilePath,
@@ -32,7 +33,6 @@ const BUILTIN_VERSION_ID = `builtin:${TEMPLATE_KEY}`;
 const PAGE_WIDTH = 595.32;
 const PAGE_HEIGHT = 841.92;
 const MAX_TEMPLATE_PDF_BYTES = 8 * 1024 * 1024;
-const MONTHS_ID = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
 
 const CONTENT_CONFIG = Object.freeze({
   issuedCity: "Bandung",
@@ -127,7 +127,7 @@ function optionalIsoDate(value) {
 }
 
 function todayIsoDate() {
-  return new Date().toISOString().slice(0, 10);
+  return getJakartaDateIso();
 }
 
 function sanitizeFilename(value) {
@@ -255,9 +255,9 @@ function topToPdfY(top, fontSize) {
 }
 
 function formatDateId(value) {
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) throw httpError(409, "Tanggal dokumen tidak valid.");
-  return `${date.getUTCDate()} ${MONTHS_ID[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+  const formatted = formatIndonesianDate(value, { fallbackToRaw: false });
+  if (!formatted) throw httpError(409, "Tanggal dokumen tidak valid.");
+  return formatted;
 }
 
 function formatPeriodLabel(periodSnapshot) {

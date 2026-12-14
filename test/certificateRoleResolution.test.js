@@ -464,6 +464,179 @@ test("Completion letter prioritizes project-level joinedAt and completedAt over 
   );
 });
 
+test("Certificate formatDateId handles ISO dates and Jakarta timezone timestamps cleanly", () => {
+  const { formatDateId } = require("../utils/documentCenterCertificateTemplates");
+
+  assert.equal(formatDateId("2026-06-22"), "22 Juni 2026");
+  assert.equal(formatDateId("2026-07-31"), "31 Juli 2026");
+  // 2026-12-14T18:30:00Z is 2026-12-15 01:30:00 WIB (Asia/Jakarta)
+  assert.equal(formatDateId(new Date("2026-12-14T18:30:00.000Z")), "15 Desember 2026");
+  assert.equal(formatDateId(new Date("2026-12-14T08:00:00.000Z")), "14 Desember 2026");
+});
+
+test("Certificate paragraph layout never drops end date for long project titles and generates valid PDF", async () => {
+  const fs = require("node:fs/promises");
+  const path = require("node:path");
+  const { PDFDocument, StandardFonts } = require("pdf-lib");
+  const {
+    PRESETS,
+    buildCertificateData,
+    layoutCertificateParagraph,
+    renderCertificatePdf
+  } = require("../utils/documentCenterCertificateTemplates");
+
+  const caseRow = {
+    student_snapshot: { name: "Mahasiswa Uji" },
+    period_snapshot: { startDate: "2026-06-22", endDate: "2026-07-31" },
+    activity_type: "Magang"
+  };
+  const projectRow = {
+    project_snapshot: {
+      title: "Abdimas IMPLEMENTATION OF GIS DASHBOARDS AND IOT SENSORS FOR LANDSLIDE EARLY WARNING SYSTEM IN DISASTER-PRONE AREAS",
+      role: "IoT Engineer",
+      joinedAt: "2026-06-22",
+      completedAt: "2026-07-31"
+    },
+    display_order: 0
+  };
+  const certData = buildCertificateData(caseRow, projectRow);
+  assert.equal(certData.periodLabel, "22 Juni 2026 sampai 31 Juli 2026");
+
+  const pdf = await PDFDocument.create();
+  const fonts = {
+    regular: await pdf.embedFont(StandardFonts.Helvetica),
+    bold: await pdf.embedFont(StandardFonts.HelveticaBold)
+  };
+  const box = PRESETS.certificate_completed_internship.layout.paragraph;
+
+  const layoutResult = layoutCertificateParagraph(certData, box, fonts);
+  assert.ok(layoutResult.lines.length <= box.maxLines, "Wrapped lines must stay within box.maxLines");
+  const joinedText = layoutResult.lines.map((line) => line.map((seg) => seg.text).join("")).join(" ");
+  assert.ok(
+    joinedText.includes("selama periode 22 Juni 2026 sampai 31 Juli 2026."),
+    `Certificate paragraph must include full start and end dates, got: ${joinedText}`
+  );
+  assert.ok(
+    joinedText.includes("EARLY WARNING SYSTEM"),
+    `Full title should fit at adaptive font size without premature 80-char cutoff, got: ${joinedText}`
+  );
+
+  // Even an extreme 260-char title must only shorten projectTitle, never drop periodLabel
+  const ultraLongData = {
+    ...certData,
+    projectTitle: "PENGEMBANGAN SISTEM PEMANTAUAN BENCANA LONGSOR BERBASIS INTERNET OF THINGS DAN DASHBOARD GEOSPASIAL REALTIME MULTILOKASI DENGAN INTEGRASI PERINGATAN DINI OTOMATIS DAN ANALITIK CUACA EKSTREM DI WILAYAH JAWA BARAT BAGIAN SELATAN TAHUN AKADEMIK 2026"
+  };
+  const ultraResult = layoutCertificateParagraph(ultraLongData, box, fonts);
+  assert.ok(ultraResult.lines.length <= box.maxLines, "Ultra-long title must fit within maxLines");
+  const ultraText = ultraResult.lines.map((line) => line.map((seg) => seg.text).join("")).join(" ");
+  assert.ok(
+    ultraText.endsWith("selama periode 22 Juni 2026 sampai 31 Juli 2026."),
+    `Ultra-long title fallback must still end with periodLabel, got: ${ultraText}`
+  );
+
+  const bgPath = path.join(__dirname, "../resources/document-center/templates/certificate-completed-internship.pdf");
+  const bgBytes = await fs.readFile(bgPath);
+  const renderedBuffer = await renderCertificatePdf({
+    backgroundBytes: bgBytes,
+    templateKey: "certificate_completed_internship",
+    data: certData,
+    documentNumber: "13.001/STASRG/XII/2026",
+    issuedAt: new Date("2026-12-14T06:00:00.000Z")
+  });
+  assert.ok(Buffer.isBuffer(renderedBuffer) && renderedBuffer.length > 1000);
+  assert.equal(renderedBuffer.subarray(0, 5).toString("ascii"), "%PDF-");
+});
+
+test("publishPreparedDocument uses publish-time issuedAt instead of old reserved/reused batch issuedAt", async () => {
+  const path = require("node:path");
+  const fs = require("node:fs/promises");
+  const publishModPath = require.resolve("../utils/documentCenterPublish");
+  const certModPath = require.resolve("../utils/documentCenterCertificateTemplates");
+  const finalModPath = require.resolve("../utils/documentCenterFinalActivity");
+
+  const originalCertExports = require(certModPath);
+  const originalFinalExports = require(finalModPath);
+  const staleBatchIssuedAt = new Date("2026-10-01T03:00:00.000Z");
+  const actualPublishIssuedAt = new Date("2026-12-14T05:45:00.000Z");
+  let capturedRenderIssuedAt = null;
+  let capturedUpdateIssuedAt = null;
+
+  // Replace module cache entries briefly so documentCenterPublish picks up stubs cleanly.
+  delete require.cache[publishModPath];
+  require.cache[certModPath].exports = {
+    ...originalCertExports,
+    renderPublishedCertificateVersion: async ({ issuedAt }) => {
+      capturedRenderIssuedAt = issuedAt;
+      return {
+        pdfBuffer: Buffer.from("%PDF-1.4\n"),
+        templateVersionId: null,
+        signer: { position: "Ketua", name: "Signer", employeeNumber: "1" },
+        snapshotData: { certificateLayoutVersion: 2, publishedAt: issuedAt }
+      };
+    }
+  };
+  require.cache[finalModPath].exports = {
+    ...originalFinalExports,
+    markIssuedForPublishedDocument: async () => {}
+  };
+
+  try {
+    const { publishPreparedDocument } = require(publishModPath);
+    const mockClient = {
+      async query(sql, params) {
+        if (sql.includes("UPDATE dc_official_documents")) {
+          capturedUpdateIssuedAt = params[2];
+          return {
+            rowCount: 1,
+            rows: [{
+              id: "DCDOC-1",
+              status: "terbit",
+              document_number: "13.001/STASRG/X/2026",
+              issued_at: params[2],
+              current_version_number: 2,
+              issue_batch_id: "DCBATCH-OLD"
+            }]
+          };
+        }
+        return { rowCount: 1, rows: [] };
+      }
+    };
+
+    const published = await publishPreparedDocument({
+      client: mockClient,
+      document: {
+        id: "DCDOC-1",
+        definition_id: "DCDEF-CERT-NORMAL-01",
+        current_version_number: 1,
+        original_filename: "DCDOC-1-draft.pdf"
+      },
+      safeDocumentId: "DCDOC-1",
+      linkedRequest: null,
+      operatorUserId: "USR-OP-1",
+      ip: "127.0.0.1",
+      issueBatch: {
+        id: "DCBATCH-OLD",
+        documentNumber: "13.001/STASRG/X/2026",
+        issuedAt: staleBatchIssuedAt,
+        reused: true
+      },
+      issuedAt: actualPublishIssuedAt
+    });
+
+    for (const file of published.generatedFiles) {
+      await fs.unlink(file.stagingPath).catch(() => {});
+    }
+
+    assert.equal(capturedRenderIssuedAt.toISOString(), actualPublishIssuedAt.toISOString());
+    assert.equal(capturedUpdateIssuedAt.toISOString(), actualPublishIssuedAt.toISOString());
+    assert.notEqual(capturedRenderIssuedAt.toISOString(), staleBatchIssuedAt.toISOString());
+  } finally {
+    delete require.cache[publishModPath];
+    require.cache[certModPath].exports = originalCertExports;
+    require.cache[finalModPath].exports = originalFinalExports;
+  }
+});
+
 
 
 
