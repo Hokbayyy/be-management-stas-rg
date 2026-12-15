@@ -164,14 +164,32 @@ router.get(
   asyncHandler(async (req, res) => {
     await ensureLogbookAttachmentColumns();
     const role = extractRole(req);
-    let studentId = role === "mahasiswa" ? req.authUser?.id : req.query.studentId;
+    let studentId;
+
+    if (role === "mahasiswa") {
+      const requesterUserId = String(req.authUser?.id || req.user?.id || "").trim();
+      if (!requesterUserId) {
+        return res.status(401).json({ message: "Autentikasi diperlukan." });
+      }
+      const studentRecord = await resolveStudentRecord(requesterUserId);
+      if (!studentRecord) {
+        console.warn("[Logbooks] Data profil mahasiswa tidak ditemukan di tabel students", {
+          userId: requesterUserId,
+          method: req.method,
+          path: req.originalUrl || req.url
+        });
+        return res.status(422).json({
+          message: "Data profil mahasiswa belum terdaftar di tabel students, hubungi admin."
+        });
+      }
+      studentId = studentRecord.id;
+    } else if (req.query.studentId) {
+      const requestedStudentId = String(req.query.studentId).trim();
+      studentId = (await resolveStudentId(requestedStudentId)) || requestedStudentId;
+    }
+
     const { projectId } = req.query;
     const normalizedProjectId = normalizeOptionalProjectId(projectId);
-
-    // Resolve studentId if it's actually a user_id
-    if (studentId) {
-      studentId = await resolveStudentId(studentId) || studentId;
-    }
 
     const filters = [
       { value: studentId, sql: (index) => `le.student_id = $${index}` },
@@ -302,10 +320,10 @@ router.post(
       hasAttachment,
       fileDataUrl,
       fileName
-    } = req.body;
+    } = req.body || {};
 
-    if (!id || !studentId || !date || !title || !description) {
-      return res.status(400).json({ message: "id, studentId, date, title, description wajib diisi." });
+    if (!id || !date || !title || !description) {
+      return res.status(400).json({ message: "id, date, title, description wajib diisi." });
     }
 
     const normalizedDate = String(date || "").trim();
@@ -320,14 +338,33 @@ router.post(
       });
     }
 
-    const requesterUserId = String(req.authUser?.id || "").trim();
-    const studentRecord = await resolveStudentRecord(studentId);
-    if (!studentRecord) {
-      return res.status(404).json({ message: "Data mahasiswa tidak ditemukan." });
+    const requesterUserId = String(req.authUser?.id || req.user?.id || "").trim();
+    if (!requesterUserId) {
+      return res.status(401).json({ message: "Autentikasi diperlukan." });
     }
 
-    if (!requesterUserId || String(studentRecord.user_id) !== requesterUserId) {
-      return res.status(403).json({ message: "studentId tidak sesuai akun login." });
+    const studentRecord = await resolveStudentRecord(requesterUserId);
+    if (!studentRecord) {
+      console.warn("[Logbooks] Data profil mahasiswa tidak ditemukan di tabel students", {
+        userId: requesterUserId,
+        method: req.method,
+        path: req.originalUrl || req.url
+      });
+      return res.status(422).json({
+        message: "Data profil mahasiswa belum terdaftar di tabel students, hubungi admin."
+      });
+    }
+
+    const providedStudentId = String(studentId || "").trim();
+    if (
+      providedStudentId &&
+      providedStudentId !== String(studentRecord.id) &&
+      providedStudentId !== String(studentRecord.user_id)
+    ) {
+      const providedRecord = await resolveStudentRecord(providedStudentId);
+      if (providedRecord && String(providedRecord.id) !== String(studentRecord.id)) {
+        return res.status(403).json({ message: "studentId tidak sesuai akun login." });
+      }
     }
 
     const resolvedStudentId = studentRecord.id;

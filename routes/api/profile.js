@@ -15,6 +15,7 @@ const {
   getApprovedWfhBonusForStudent
 } = require("../../utils/wfhQuotaBonus");
 const { cleanupAlumniPicketData } = require("../../utils/picketService");
+const { resolveStudentId } = require("../../utils/studentResolver");
 const {
   ensureEventPortalTables,
   formatZodErrors,
@@ -62,7 +63,7 @@ const portalPasswordChangeSchema = z
     }
   });
 
-function enforceProfileOwnership(req, res, targetUserId) {
+async function enforceProfileOwnership(req, res, targetUserId) {
   const requester = req.authUser;
   if (!requester?.id) {
     res.status(401).json({ success: false, message: "Autentikasi diperlukan." });
@@ -71,11 +72,17 @@ function enforceProfileOwnership(req, res, targetUserId) {
   const role = String(requester.role || "").trim().toLowerCase();
   const isOperator = role === "operator" || role === "admin";
   const isSelf = String(requester.id) === String(targetUserId);
-  if (!isOperator && !isSelf) {
-    res.status(403).json({ success: false, message: "Akses ditolak." });
-    return false;
+  if (isOperator || isSelf) {
+    return true;
   }
-  return true;
+  if (role === "mahasiswa") {
+    const ownStudentId = await resolveStudentId(requester.id);
+    if (ownStudentId && String(ownStudentId) === String(targetUserId)) {
+      return true;
+    }
+  }
+  res.status(403).json({ success: false, message: "Akses ditolak." });
+  return false;
 }
 
 async function fetchPortalProfile(userId) {
@@ -307,9 +314,12 @@ function mapProfileRow(row, req) {
     wfhUsed: row.wfh_used
   });
   const photoUrl = resolvePhotoUrl(req, row.photo_url);
+  const studentId = row.student_id ?? null;
 
   return {
     ...row,
+    student_id: studentId,
+    studentId,
     photo_url: photoUrl,
     photoUrl,
     base_wfh_quota: wfhSummary.baseWfhQuota,
@@ -570,7 +580,7 @@ router.post(
     }
 
     const safeUserId = requireSafeId(userId, "userId");
-    if (!enforceProfileOwnership(req, res, safeUserId)) return;
+    if (!(await enforceProfileOwnership(req, res, safeUserId))) return;
 
     const existingUser = await query(
       `
@@ -629,7 +639,7 @@ router.delete(
     await ensureProfileColumns();
 
     const userId = requireSafeId(req.params.userId, "userId");
-    if (!enforceProfileOwnership(req, res, userId)) return;
+    if (!(await enforceProfileOwnership(req, res, userId))) return;
 
     const existingUser = await query(
       `
@@ -675,7 +685,7 @@ router.get(
     await ensureProfileColumns();
 
     const userId = requireSafeId(req.params.userId, "userId");
-    if (!enforceProfileOwnership(req, res, userId)) return;
+    if (!(await enforceProfileOwnership(req, res, userId))) return;
     const monthBounds = getJakartaMonthBounds(new Date());
 
     const result = await query(
@@ -700,14 +710,14 @@ router.get(
         COALESCE(s.wfh_quota, 0)::int AS wfh_quota,
         COUNT(lr.id)::int AS wfh_used
       FROM users u
-      LEFT JOIN students s ON s.user_id = u.id
+      LEFT JOIN students s ON s.user_id = u.id OR s.id = u.id
       LEFT JOIN leave_requests lr 
         ON lr.student_id = s.id 
        AND lr.jenis_pengajuan = 'wfh' 
        AND lr.status = 'Disetujui'
        AND lr.counts_against_wfh_quota IS NOT FALSE
        AND lr.periode_start BETWEEN $2::date AND $3::date
-      WHERE u.id = $1
+      WHERE u.id = $1 OR s.id = $1
       GROUP BY 
         u.id,
         u.name,
@@ -855,7 +865,7 @@ router.patch(
     await ensureProfileColumns();
 
     const userId = requireSafeId(req.params.userId, "userId");
-    if (!enforceProfileOwnership(req, res, userId)) return;
+    if (!(await enforceProfileOwnership(req, res, userId))) return;
     const payload = req.body || {};
     const {
       name,
