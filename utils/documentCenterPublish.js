@@ -113,8 +113,8 @@ async function getPublishTimestamp(client) {
   const result = await client.query(
     `
     SELECT NOW() AS issued_at,
-           EXTRACT(YEAR FROM NOW())::int AS sequence_year,
-           EXTRACT(MONTH FROM NOW())::int AS sequence_month
+           EXTRACT(YEAR FROM (NOW() AT TIME ZONE 'Asia/Jakarta'))::int AS sequence_year,
+           EXTRACT(MONTH FROM (NOW() AT TIME ZONE 'Asia/Jakarta'))::int AS sequence_month
     `
   );
   return result.rows[0];
@@ -607,8 +607,10 @@ async function publishPreparedDocument({
   linkedRequest,
   operatorUserId,
   ip,
-  issueBatch
+  issueBatch,
+  issuedAt: publishIssuedAt = null
 }) {
+  const effectiveIssuedAt = publishIssuedAt || issueBatch.issuedAt;
   const generatedFiles = [];
   const isCompletionLetter = document.definition_id === "DCDEF-COMPLETE-NORMAL-01" ||
     document.definition_id === "DCDEF-COMPLETE-EARLY-01";
@@ -619,14 +621,14 @@ async function publishPreparedDocument({
       client,
       document,
       documentNumber: issueBatch.documentNumber,
-      issuedAt: issueBatch.issuedAt
+      issuedAt: effectiveIssuedAt
     })
     : isGeneratedCertificate
       ? await renderPublishedCertificateVersion({
         client,
         document,
         documentNumber: issueBatch.documentNumber,
-        issuedAt: issueBatch.issuedAt
+        issuedAt: effectiveIssuedAt
       })
       : null;
 
@@ -682,7 +684,7 @@ async function publishPreparedDocument({
       AND issue_batch_id IS NULL
     RETURNING id, status, document_number, issued_at, current_version_number, issue_batch_id
     `,
-    [safeDocumentId, issueBatch.documentNumber, issueBatch.issuedAt, operatorUserId, nextVersionNumber, issueBatch.id]
+    [safeDocumentId, issueBatch.documentNumber, effectiveIssuedAt, operatorUserId, nextVersionNumber, issueBatch.id]
   );
   if (updated.rowCount === 0) {
     throw createHttpError(409, "Dokumen belum memenuhi syarat untuk diterbitkan.");
@@ -799,6 +801,22 @@ async function publishDocumentsInIssueBatches({ documentIds, authUser, ip, reuse
 
       const batchKey = issueBatch ? `existing:${issueBatch.id}` : `new:${item.document.type_code}`;
       if (!batchesByKey.has(batchKey)) {
+        if (issueBatch?.reserved) {
+          // Align reserved unused batch timestamp with actual publish time rather than reservation time.
+          const updatedBatch = await client.query(
+            `UPDATE dc_issue_batches b
+             SET issued_at = $2
+             WHERE b.id = $1
+               AND NOT EXISTS (
+                 SELECT 1 FROM dc_official_documents od WHERE od.issue_batch_id = b.id
+               )
+             RETURNING issued_at`,
+            [issueBatch.id, publishTime.issued_at]
+          );
+          if (updatedBatch.rowCount) {
+            issueBatch.issuedAt = updatedBatch.rows[0].issued_at;
+          }
+        }
         batchesByKey.set(
           batchKey,
           issueBatch || await createIssueBatch(client, {
@@ -821,7 +839,8 @@ async function publishDocumentsInIssueBatches({ documentIds, authUser, ip, reuse
         linkedRequest: item.linkedRequest,
         operatorUserId,
         ip,
-        issueBatch
+        issueBatch,
+        issuedAt: publishTime.issued_at
       });
       generatedFiles.push(...published.generatedFiles);
       results.push({
@@ -883,6 +902,8 @@ async function publishDocumentBatch({ authUser, ip, body, reuseFinalActivityIssu
 module.exports = {
   publishDocument,
   publishDocumentBatch,
+  publishPreparedDocument,
+  getPublishTimestamp,
   reserveDocumentCenterNumber,
   listReservedDocumentCenterNumbers,
   releaseDocumentCenterNumber

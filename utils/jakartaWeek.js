@@ -50,7 +50,46 @@ function getPreviousJakartaWeekBounds(date = new Date()) {
   return getJakartaWeekBounds(previousWeekAnchor);
 }
 
+const MONTHS_ID = [
+  "Januari",
+  "Februari",
+  "Maret",
+  "April",
+  "Mei",
+  "Juni",
+  "Juli",
+  "Agustus",
+  "September",
+  "Oktober",
+  "November",
+  "Desember"
+];
+
+function formatIndonesianDate(value, { fallbackToRaw = true } = {}) {
+  if (!value) return "";
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (dateOnlyMatch) {
+      const year = Number(dateOnlyMatch[1]);
+      const monthIndex = Number(dateOnlyMatch[2]) - 1;
+      const day = Number(dateOnlyMatch[3]);
+      if (MONTHS_ID[monthIndex] && day >= 1 && day <= 31) {
+        return `${day} ${MONTHS_ID[monthIndex]} ${year}`;
+      }
+    }
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return fallbackToRaw ? String(value) : null;
+  }
+  const jakartaDate = shiftToJakarta(date);
+  return `${jakartaDate.getUTCDate()} ${MONTHS_ID[jakartaDate.getUTCMonth()]} ${jakartaDate.getUTCFullYear()}`;
+}
+
 module.exports = {
+  MONTHS_ID,
+  formatIndonesianDate,
   getJakartaDateIso,
   getJakartaWeekBounds,
   getJakartaMonthBounds,

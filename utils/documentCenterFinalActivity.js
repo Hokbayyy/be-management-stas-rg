@@ -5,6 +5,7 @@ const { requireSafeId } = require("./securityValidation");
 const { buildStudentKey } = require("./documentCenterIdentity");
 const { createDocumentCenterDraft } = require("./documentCenterDraftUpload");
 const {
+  CERTIFICATE_LAYOUT_VERSION,
   generateCertificateDraft,
   buildCertificateData,
   renderPublishedCertificateVersion
@@ -362,7 +363,7 @@ async function loadEligibleProjects(client, studentId) {
              projectIdExpr: "rm.project_id"
            })} AS project_role,
            gsp.position_label AS graduation_position_label,
-           TO_CHAR(rm.bergabung, 'YYYY-MM-DD') AS project_joined_at,
+           TO_CHAR(COALESCE(rm.bergabung, s.bergabung), 'YYYY-MM-DD') AS project_joined_at,
            TO_CHAR(rm.selesai, 'YYYY-MM-DD') AS project_completed_at
     FROM students s
     JOIN research_memberships rm
@@ -1665,7 +1666,31 @@ async function queryCaseProjectsWithResolvedRole(caseId) {
            od.document_number AS certificate_document_number,
            od.status AS certificate_document_status,
            od.current_version_number AS certificate_document_version,
-           od.issued_at AS certificate_document_issued_at
+           od.issued_at AS certificate_document_issued_at,
+           (
+             SELECT TO_CHAR(COALESCE(rm_d.bergabung, s_d.bergabung), 'YYYY-MM-DD')
+             FROM dc_final_activity_cases c_d
+             JOIN students s_d ON s_d.id = c_d.legacy_student_id
+             LEFT JOIN research_memberships rm_d
+               ON rm_d.user_id = s_d.user_id
+              AND (rm_d.project_id = cp.legacy_project_id OR cp.legacy_project_id IS NULL)
+              AND LOWER(COALESCE(rm_d.member_type, 'mahasiswa')) = 'mahasiswa'
+             WHERE c_d.id = cp.final_activity_case_id
+             ORDER BY CASE WHEN rm_d.project_id = cp.legacy_project_id THEN 0 ELSE 1 END, rm_d.id ASC NULLS LAST
+             LIMIT 1
+           ) AS resolved_joined_at,
+           (
+             SELECT TO_CHAR(rm_e.selesai, 'YYYY-MM-DD')
+             FROM dc_final_activity_cases c_e
+             JOIN students s_e ON s_e.id = c_e.legacy_student_id
+             JOIN research_memberships rm_e
+               ON rm_e.user_id = s_e.user_id
+              AND (rm_e.project_id = cp.legacy_project_id OR cp.legacy_project_id IS NULL)
+              AND LOWER(COALESCE(rm_e.member_type, 'mahasiswa')) = 'mahasiswa'
+             WHERE c_e.id = cp.final_activity_case_id
+             ORDER BY CASE WHEN rm_e.project_id = cp.legacy_project_id THEN 0 ELSE 1 END, rm_e.id ASC
+             LIMIT 1
+           ) AS resolved_completed_at
     FROM dc_final_activity_case_projects cp
     LEFT JOIN dc_official_documents od ON od.id = cp.certificate_document_id
     WHERE cp.final_activity_case_id = $1
@@ -1706,7 +1731,9 @@ async function detailCase(id) {
     }
     const roleMismatch = Boolean(targetRole) && snapshotRole !== targetRole;
     const titleMismatch = Boolean(resolvedTitle) && snapshotTitle !== resolvedTitle;
-    return roleMismatch || titleMismatch;
+    const missingJoined = !row.project_snapshot?.joinedAt && Boolean(row.resolved_joined_at);
+    const missingCompleted = !row.project_snapshot?.completedAt && Boolean(row.resolved_completed_at);
+    return roleMismatch || titleMismatch || missingJoined || missingCompleted;
   });
   if (needsAlumniHeal) {
     const healed = await healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent: true }).catch(() => false);
@@ -2250,7 +2277,7 @@ async function updateFinalActivityDynamicData({ id, body, authUser, ip }) {
   }
 }
 
-async function healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent = false } = {}) {
+async function healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent = false, ensureLatestCertificateLayout = false } = {}) {
   await ensureSpecificStudentResearchRoles();
   const client = await pool.connect();
   const generatedFiles = [];
@@ -2371,13 +2398,13 @@ async function healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent = false
                 LIMIT 1
               ) AS resolved_project_short_title,
               (
-                SELECT TO_CHAR(rm.bergabung, 'YYYY-MM-DD')
+                SELECT TO_CHAR(COALESCE(rm.bergabung, s.bergabung), 'YYYY-MM-DD')
                 FROM students s
-                JOIN research_memberships rm ON rm.user_id = s.user_id
+                LEFT JOIN research_memberships rm ON rm.user_id = s.user_id
                 WHERE s.id = $2
                   AND (rm.project_id = cp.legacy_project_id OR cp.legacy_project_id IS NULL)
                   AND LOWER(COALESCE(rm.member_type, 'mahasiswa')) = 'mahasiswa'
-                ORDER BY CASE WHEN rm.project_id = cp.legacy_project_id THEN 0 ELSE 1 END, rm.id ASC
+                ORDER BY CASE WHEN rm.project_id = cp.legacy_project_id THEN 0 ELSE 1 END, rm.id ASC NULLS LAST
                 LIMIT 1
               ) AS resolved_joined_at,
               (
@@ -2389,7 +2416,22 @@ async function healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent = false
                   AND LOWER(COALESCE(rm.member_type, 'mahasiswa')) = 'mahasiswa'
                 ORDER BY CASE WHEN rm.project_id = cp.legacy_project_id THEN 0 ELSE 1 END, rm.id ASC
                 LIMIT 1
-              ) AS resolved_completed_at
+              ) AS resolved_completed_at,
+              (
+                SELECT od.status
+                FROM dc_official_documents od
+                WHERE od.id = cp.certificate_document_id
+                LIMIT 1
+              ) AS cert_doc_status,
+              (
+                SELECT dv.snapshot_data->>'certificateLayoutVersion'
+                FROM dc_official_documents od
+                JOIN dc_document_versions dv
+                  ON dv.document_id = od.id
+                 AND dv.version_number = od.current_version_number
+                WHERE od.id = cp.certificate_document_id
+                LIMIT 1
+              ) AS cert_layout_version
        FROM dc_final_activity_case_projects cp
        WHERE cp.final_activity_case_id = $1
        ORDER BY cp.display_order, cp.id
@@ -2442,8 +2484,13 @@ async function healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent = false
         !snapshotTitle ||
         (forceSyncFromStudent && snapshotTitle !== resolvedTitle)
       );
-      const shouldUpdateJoined = Boolean(resolvedJoinedAt) && row.project_snapshot?.joinedAt !== resolvedJoinedAt;
-      const shouldUpdateCompleted = Boolean(resolvedCompletedAt) && row.project_snapshot?.completedAt !== resolvedCompletedAt;
+      const shouldUpdateJoined = Boolean(resolvedJoinedAt) && (
+        !row.project_snapshot?.joinedAt ||
+        (forceSyncFromStudent && row.project_snapshot?.joinedAt !== resolvedJoinedAt)
+      );
+      const shouldUpdateCompleted = forceSyncFromStudent
+        ? (row.project_snapshot?.completedAt || "") !== resolvedCompletedAt
+        : (!row.project_snapshot?.completedAt && Boolean(resolvedCompletedAt));
       const shouldUpdateDates = shouldUpdateJoined || shouldUpdateCompleted;
       if (shouldUpdateRole || shouldUpdateTitle || shouldUpdateDates) {
         const nextProjectSnapshot = {
@@ -2451,7 +2498,7 @@ async function healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent = false
           ...(shouldUpdateRole ? { role: targetRole } : {}),
           ...(shouldUpdateTitle ? { title: resolvedTitle, shortTitle: resolvedShortTitle || row.project_snapshot?.shortTitle || null } : {}),
           ...(shouldUpdateJoined ? { joinedAt: resolvedJoinedAt } : {}),
-          ...(shouldUpdateCompleted ? { completedAt: resolvedCompletedAt } : {})
+          ...(shouldUpdateCompleted ? { completedAt: resolvedCompletedAt || null } : {})
         };
         await client.query(
           `UPDATE dc_final_activity_case_projects
@@ -2460,12 +2507,19 @@ async function healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent = false
           [row.id, JSON.stringify(nextProjectSnapshot)]
         );
         if (row.certificate_document_id) {
+          const participantPeriod = projectPeriodSnapshot(caseRow, { ...row, project_snapshot: nextProjectSnapshot });
           await client.query(
             `UPDATE dc_official_document_students
              SET participant_role=$2,
-                 project_name_snapshot=COALESCE($3, project_name_snapshot)
+                 project_name_snapshot=COALESCE($3, project_name_snapshot),
+                 period_snapshot=COALESCE($4, period_snapshot)
              WHERE document_id=$1`,
-            [row.certificate_document_id, nextProjectSnapshot.role || targetRole, nextProjectSnapshot.title || null]
+            [
+              row.certificate_document_id,
+              nextProjectSnapshot.role || targetRole,
+              nextProjectSnapshot.title || null,
+              periodText(participantPeriod)
+            ]
           );
         }
         updatedAny = true;
@@ -2487,31 +2541,47 @@ async function healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent = false
     }
 
     if (caseRow.completion_document_id && projectRows[0]?.project_snapshot?.role) {
+      const completionParticipantPeriod = projectPeriodSnapshot(caseRow, projectRows[0]);
       const completionParticipantUpdate = await client.query(
         `UPDATE dc_official_document_students
          SET participant_role=$2,
-             project_name_snapshot=COALESCE($3, project_name_snapshot)
+             project_name_snapshot=COALESCE($3, project_name_snapshot),
+             period_snapshot=COALESCE($4, period_snapshot)
          WHERE document_id=$1
-           AND ($4 = TRUE OR participant_role IS DISTINCT FROM $2 OR LOWER(BTRIM(COALESCE(participant_role, ''))) IN (${SQL_GENERIC_ROLES_LIST}))`,
+           AND ($5 = TRUE OR participant_role IS DISTINCT FROM $2 OR LOWER(BTRIM(COALESCE(participant_role, ''))) IN (${SQL_GENERIC_ROLES_LIST}))`,
         [
           caseRow.completion_document_id,
           projectRows[0].project_snapshot.role,
           projectRows[0].project_snapshot.title || null,
-          Boolean(forceSyncFromStudent)
+          periodText(completionParticipantPeriod),
+          Boolean(forceSyncFromStudent || updatedAny)
         ]
       );
       if (completionParticipantUpdate.rowCount > 0) updatedAny = true;
     }
 
-    if (!updatedAny && !forceSyncFromStudent) {
+    const layoutTargetVersion = String(CERTIFICATE_LAYOUT_VERSION);
+    const certRowsNeedingLayoutUpgrade = ensureLatestCertificateLayout
+      ? projectRows.filter(
+        (r) => r.certificate_document_id && r.cert_doc_status && r.cert_doc_status !== "dicabut" && r.cert_layout_version !== layoutTargetVersion
+      )
+      : [];
+
+    if (!updatedAny && !forceSyncFromStudent && certRowsNeedingLayoutUpgrade.length === 0) {
       await client.query("ROLLBACK");
       return false;
     }
 
     if (["draft_created", "issued"].includes(caseRow.case_status) || caseRow.completion_document_id || projectRows.some((r) => r.certificate_document_id)) {
-      const completion = await regenerateCompletionDocument(client, { caseRow, projectRows });
-      if (completion?.finalPath) generatedFiles.push(completion.finalPath);
+      if (updatedAny || forceSyncFromStudent) {
+        const completion = await regenerateCompletionDocument(client, { caseRow, projectRows });
+        if (completion?.finalPath) generatedFiles.push(completion.finalPath);
+      }
       for (const projectRow of projectRows) {
+        const needsCertRegen = updatedAny ||
+          forceSyncFromStudent ||
+          (ensureLatestCertificateLayout && projectRow.certificate_document_id && projectRow.cert_doc_status !== "dicabut" && projectRow.cert_layout_version !== layoutTargetVersion);
+        if (!needsCertRegen) continue;
         const certificate = await regenerateCertificateDocument(client, { caseRow, projectRow });
         if (certificate?.finalPath) generatedFiles.push(certificate.finalPath);
       }
@@ -2531,18 +2601,55 @@ async function healCaseAlumniRoleByCaseId(caseId, { forceSyncFromStudent = false
 async function healCaseAlumniRoleByDocumentId(documentId) {
   if (!documentId) return false;
   await ensureSpecificStudentResearchRoles();
+  const layoutTargetVersion = String(CERTIFICATE_LAYOUT_VERSION);
   const check = await pool.query(
-    `SELECT cp.final_activity_case_id AS case_id
+    `SELECT cp.final_activity_case_id AS case_id,
+            TRUE AS needs_layout_check
      FROM dc_final_activity_case_projects cp
+     JOIN dc_official_documents od ON od.id = cp.certificate_document_id
+     LEFT JOIN dc_document_versions dv
+       ON dv.document_id = od.id
+      AND dv.version_number = od.current_version_number
      LEFT JOIN dc_official_document_students ods ON ods.document_id = cp.certificate_document_id
      WHERE cp.certificate_document_id = $1
+       AND od.status IN ('draft', 'terbit', 'diarsipkan')
        AND (
          LOWER(BTRIM(COALESCE(cp.project_snapshot->>'role', ''))) IN (${SQL_GENERIC_ROLES_LIST}, 'web developer')
          OR LOWER(BTRIM(COALESCE(ods.participant_role, ''))) IN (${SQL_GENERIC_ROLES_LIST}, 'web developer')
          OR ods.participant_role IS DISTINCT FROM (cp.project_snapshot->>'role')
+         OR dv.snapshot_data->>'certificateLayoutVersion' IS DISTINCT FROM $2
+         OR (
+           NULLIF(BTRIM(COALESCE(cp.project_snapshot->>'joinedAt', '')), '') IS NULL
+           AND EXISTS (
+             SELECT 1
+             FROM dc_final_activity_cases c_j
+             JOIN students s_j ON s_j.id = c_j.legacy_student_id
+             LEFT JOIN research_memberships rm_j
+               ON rm_j.user_id = s_j.user_id
+              AND (rm_j.project_id = cp.legacy_project_id OR cp.legacy_project_id IS NULL)
+              AND LOWER(COALESCE(rm_j.member_type, 'mahasiswa')) = 'mahasiswa'
+             WHERE c_j.id = cp.final_activity_case_id
+               AND COALESCE(rm_j.bergabung, s_j.bergabung) IS NOT NULL
+           )
+         )
+         OR (
+           NULLIF(BTRIM(COALESCE(cp.project_snapshot->>'completedAt', '')), '') IS NULL
+           AND EXISTS (
+             SELECT 1
+             FROM dc_final_activity_cases c_e
+             JOIN students s_e ON s_e.id = c_e.legacy_student_id
+             JOIN research_memberships rm_e
+               ON rm_e.user_id = s_e.user_id
+              AND (rm_e.project_id = cp.legacy_project_id OR cp.legacy_project_id IS NULL)
+              AND LOWER(COALESCE(rm_e.member_type, 'mahasiswa')) = 'mahasiswa'
+             WHERE c_e.id = cp.final_activity_case_id
+               AND rm_e.selesai IS NOT NULL
+           )
+         )
        )
      UNION
-     SELECT c.id AS case_id
+     SELECT c.id AS case_id,
+            FALSE AS needs_layout_check
      FROM dc_final_activity_cases c
      LEFT JOIN dc_official_document_students ods ON ods.document_id = c.completion_document_id
      WHERE c.completion_document_id = $1
@@ -2559,10 +2666,12 @@ async function healCaseAlumniRoleByDocumentId(documentId) {
          )
        )
      LIMIT 1`,
-    [documentId]
+    [documentId, layoutTargetVersion]
   );
   if (!check.rowCount) return false;
-  return healCaseAlumniRoleByCaseId(check.rows[0].case_id);
+  return healCaseAlumniRoleByCaseId(check.rows[0].case_id, {
+    ensureLatestCertificateLayout: Boolean(check.rows[0].needs_layout_check)
+  });
 }
 
 async function healStudentFinalActivityCases(studentId) {
