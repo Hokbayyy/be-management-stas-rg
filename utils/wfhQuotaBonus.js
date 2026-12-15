@@ -58,9 +58,42 @@ async function ensureWfhQuotaRequestsTable(clientOrPool = null) {
     `);
 
     await run(`
+      ALTER TABLE wfh_quota_requests
+        ADD COLUMN IF NOT EXISTS attendance_record_id TEXT REFERENCES attendance_records(id) ON DELETE CASCADE,
+        ADD COLUMN IF NOT EXISTS claim_type TEXT CHECK (claim_type IN ('overtime', 'holiday')),
+        ADD COLUMN IF NOT EXISTS attendance_date DATE,
+        ADD COLUMN IF NOT EXISTS target_month VARCHAR(7),
+        ADD COLUMN IF NOT EXISTS requested_days INTEGER NOT NULL DEFAULT 1 CHECK (requested_days >= 1),
+        ADD COLUMN IF NOT EXISTS total_work_hours NUMERIC(5,2),
+        ADD COLUMN IF NOT EXISTS overtime_hours NUMERIC(5,2) NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS project_id TEXT REFERENCES research_projects(id) ON DELETE SET NULL,
+        ADD COLUMN IF NOT EXISTS project_name TEXT,
+        ADD COLUMN IF NOT EXISTS urgency_category TEXT,
+        ADD COLUMN IF NOT EXISTS work_summary TEXT,
+        ADD COLUMN IF NOT EXISTS deliverable_output TEXT,
+        ADD COLUMN IF NOT EXISTS blockers_next_steps TEXT,
+        ADD COLUMN IF NOT EXISTS supporting_link TEXT,
+        ADD COLUMN IF NOT EXISTS evidence_url TEXT,
+        ADD COLUMN IF NOT EXISTS evidence_name TEXT,
+        ADD COLUMN IF NOT EXISTS evidence_mime_type TEXT
+    `);
+
+    if (!clientOrPool) {
+      for (const legacyCol of ["requested_additional_days", "alasan"]) {
+        try {
+          await run(`ALTER TABLE wfh_quota_requests ALTER COLUMN ${legacyCol} DROP NOT NULL`);
+        } catch (err) {
+          if (err?.code && err.code !== "42703") {
+            throw err;
+          }
+        }
+      }
+    }
+
+    await run(`
       CREATE UNIQUE INDEX IF NOT EXISTS uq_wfh_quota_requests_active_session
         ON wfh_quota_requests (student_id, attendance_record_id)
-        WHERE status IN ('Menunggu', 'Disetujui')
+        WHERE status IN ('Menunggu', 'Disetujui') AND attendance_record_id IS NOT NULL
     `);
 
     await run(`
