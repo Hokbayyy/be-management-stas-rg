@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcrypt");
 const { z } = require("zod");
@@ -17,12 +18,25 @@ const {
   PWA_PERMANENT_TTL_MS,
   PWA_PERMANENT_EXPIRES_IN
 } = require("../../utils/jwtSessionStore");
+const {
+  ensureEventPortalTables,
+  formatZodErrors,
+  mapPortalRole,
+  sanitizeText,
+  sendPortalError
+} = require("../../utils/eventPortalHelpers");
 
 const router = express.Router();
 
 const INACTIVE_ACCOUNT_MESSAGE = "Akun Anda tidak aktif. Silakan hubungi administrator.";
+const REMEMBER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const REMEMBER_SESSION_EXPIRES_IN = "30d";
 
 const loginSchema = z.object({
+  login: z.preprocess(
+    (value) => (value == null ? undefined : value),
+    z.string().trim().min(1).max(160)
+  ).optional(),
   identifier: z.preprocess(
     (value) => (value == null ? undefined : value),
     z.string().trim().min(1).max(160)
@@ -31,9 +45,10 @@ const loginSchema = z.object({
     (value) => (value == null ? undefined : value),
     z.string().trim().min(1).max(160)
   ).optional(),
-  password: z.string().min(1).max(200)
+  password: z.string().min(1).max(200),
+  remember: z.boolean().optional()
 }).superRefine((value, ctx) => {
-  if (!value.identifier && !value.email) {
+  if (!value.login && !value.identifier && !value.email) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ["email"],
@@ -42,8 +57,27 @@ const loginSchema = z.object({
   }
 });
 
+const registerSchema = z.object({
+  name: z.string().trim().min(2, "Nama lengkap minimal 2 karakter").max(160),
+  email: z.string().trim().email("Format email tidak valid").max(160),
+  whatsapp: z
+    .string()
+    .trim()
+    .regex(/^\+?[0-9][0-9\s-]{7,19}$/, "Format nomor WhatsApp tidak valid"),
+  institution: z.string().trim().min(2, "Institusi wajib diisi").max(200),
+  password: z.string().min(8, "Kata sandi minimal 8 karakter").max(200)
+});
+
+function makeInitials(name) {
+  const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "US";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] || ""}${parts[1][0] || ""}`.toUpperCase();
+}
+
 function sendLoginError(res, statusCode, message, extra = {}) {
   return res.status(statusCode).json({
+    success: false,
     status: "error",
     message,
     ...extra
@@ -54,7 +88,7 @@ function formatLoginValidationErrors(error) {
   const errors = {};
 
   for (const issue of error.issues || []) {
-    const field = issue.path[0] === "identifier" ? "email" : issue.path[0];
+    const field = issue.path[0] === "identifier" || issue.path[0] === "login" ? "email" : issue.path[0];
     if (!field) continue;
 
     if (!errors[field]) errors[field] = [];
@@ -100,11 +134,83 @@ async function ensureAuthLoginColumns() {
         ADD COLUMN IF NOT EXISTS withdrawal_at TIMESTAMPTZ,
         ADD COLUMN IF NOT EXISTS scheduled_deletion_at TIMESTAMPTZ
       `);
-    })();
+
+      await ensureEventPortalTables();
+    })().catch((err) => {
+      ensureAuthLoginColumnsPromise = null;
+      throw err;
+    });
   }
 
   await ensureAuthLoginColumnsPromise;
 }
+
+router.post(
+  "/register",
+  asyncHandler(async (req, res) => {
+    await ensureAuthLoginColumns();
+
+    const validation = registerSchema.safeParse(req.body || {});
+    if (!validation.success) {
+      return sendPortalError(res, 400, "Data pendaftaran tidak valid.", formatZodErrors(validation.error));
+    }
+
+    const name = sanitizeText(validation.data.name);
+    const email = validation.data.email.toLowerCase();
+    const whatsapp = sanitizeText(validation.data.whatsapp).replace(/\s+/g, "");
+    const institution = sanitizeText(validation.data.institution);
+    const { password } = validation.data;
+
+    if (name.length < 2) {
+      return sendPortalError(res, 400, "Nama lengkap tidak valid.", {
+        fieldErrors: { name: ["Nama lengkap minimal 2 karakter"] }
+      });
+    }
+
+    const existing = await query(
+      `SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+      [email]
+    );
+
+    if (existing.rowCount > 0) {
+      return sendPortalError(res, 409, "Email sudah terdaftar.");
+    }
+
+    const userId = `usr_${crypto.randomBytes(6).toString("hex")}`;
+    const initials = makeInitials(name);
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    try {
+      await query(
+        `
+        INSERT INTO users (
+          id, name, initials, role, email, phone, institution, is_verified, password_hash, is_active
+        )
+        VALUES ($1, $2, $3, 'external', $4, $5, $6, TRUE, $7, TRUE)
+        `,
+        [userId, name, initials, email, whatsapp, institution, passwordHash]
+      );
+    } catch (err) {
+      if (err?.code === "23505") {
+        return sendPortalError(res, 409, "Email sudah terdaftar.");
+      }
+      throw err;
+    }
+
+    return res.status(201).json({
+      success: true,
+      data: {
+        userId,
+        name,
+        email,
+        whatsapp,
+        institution,
+        role: "EXTERNAL",
+        isVerified: true
+      }
+    });
+  })
+);
 
 router.post(
   "/login",
@@ -114,23 +220,29 @@ router.post(
     const validation = loginSchema.safeParse(req.body);
     if (!validation.success) {
       return res.status(400).json({
+        success: false,
         status: "error",
+        message: "Data login tidak valid.",
         errors: formatLoginValidationErrors(validation.error)
       });
     }
 
-    const { password } = validation.data;
-    const identifier = validation.data.identifier || validation.data.email;
+    const { password, remember } = validation.data;
+    const identifier = validation.data.login || validation.data.identifier || validation.data.email;
 
     const result = await query(
       `
-      SELECT u.id, u.name, u.initials, u.role, u.prodi, u.password_hash, u.is_active,
+      SELECT u.id, u.name, u.initials, u.email, u.role, u.prodi, u.institution, u.password_hash, u.is_active,
              s.nim, s.tipe, s.status AS student_status, s.withdrawal_at, s.scheduled_deletion_at,
              l.nip
       FROM users u
       LEFT JOIN students s ON s.user_id = u.id
       LEFT JOIN lecturers l ON l.user_id = u.id
-      WHERE u.id = $1 OR u.email = $1 OR s.nim = $1 OR l.nip = $1
+      WHERE u.id = $1
+         OR LOWER(u.email) = LOWER($1)
+         OR LOWER(u.username) = LOWER($1)
+         OR s.nim = $1
+         OR l.nip = $1
       LIMIT 1
       `,
       [identifier]
@@ -189,9 +301,11 @@ router.post(
         maxAge: PWA_PERMANENT_TTL_MS
       });
     } else {
-      // Login Web (Laptop/Desktop): Menggunakan session 1 jam di jwt_sessions
+      // Login Web (Laptop/Desktop): Menggunakan session 1 jam (atau 30 hari bila remember=true) di jwt_sessions
+      const sessionTtlMs = remember === true ? REMEMBER_SESSION_TTL_MS : JWT_SESSION_TTL_MS;
+      const sessionExpiresIn = remember === true ? REMEMBER_SESSION_EXPIRES_IN : JWT_SESSION_EXPIRES_IN;
       const sessionId = generateSessionId();
-      const expiresAt = new Date(Date.now() + JWT_SESSION_TTL_MS);
+      const expiresAt = new Date(Date.now() + sessionTtlMs);
       token = jwt.sign(
         {
           id: user.id,
@@ -200,7 +314,7 @@ router.post(
           jti: sessionId
         },
         env.jwtSecret,
-        { expiresIn: JWT_SESSION_EXPIRES_IN }
+        { expiresIn: sessionExpiresIn }
       );
 
       await createJwtSession({
@@ -210,22 +324,35 @@ router.post(
         expiresAt,
         userAgent: userAgentStr || null,
         ip: req.ip || null,
-        ttlMs: JWT_SESSION_TTL_MS
+        ttlMs: sessionTtlMs
       });
 
       res.cookie("accessToken", token, {
         ...getAuthCookieOptions(),
-        maxAge: JWT_SESSION_TTL_MS
+        maxAge: sessionTtlMs
       });
     }
 
+    const portalRole = mapPortalRole(user.role);
+
     return res.json({
+      success: true,
+      data: {
+        userId: user.id,
+        name: user.name,
+        email: user.email || null,
+        role: portalRole,
+        institution: user.institution || null
+      },
       user: {
         id: user.id,
         name: user.name,
         initials: user.initials,
+        email: user.email || null,
         role: user.role,
+        portalRole,
         prodi: user.prodi,
+        institution: user.institution || null,
         tipe: user.role === "mahasiswa" ? user.tipe : undefined,
         status: user.role === "mahasiswa" ? user.student_status : undefined,
         studentStatus: user.role === "mahasiswa" ? user.student_status : undefined
@@ -242,12 +369,13 @@ router.get(
     await ensureAuthLoginColumns();
 
     if (!req.authUser?.id) {
-      return res.status(401).json({ message: "Tidak terautentikasi." });
+      return res.status(401).json({ success: false, message: "Tidak terautentikasi." });
     }
 
     const result = await query(
       `
-      SELECT u.id, u.name, u.initials, u.role, u.prodi, u.is_active,
+      SELECT u.id, u.name, u.initials, u.email, u.role, u.prodi, u.institution, u.is_active,
+             s.fakultas AS student_fakultas,
              s.tipe AS student_tipe,
              s.status AS student_status
       FROM users u
@@ -259,7 +387,7 @@ router.get(
     );
 
     if (result.rowCount === 0 || result.rows[0].is_active === false) {
-      return res.status(401).json({ message: "Sesi tidak valid." });
+      return res.status(401).json({ success: false, message: "Sesi tidak valid." });
     }
 
     const user = result.rows[0];
@@ -286,13 +414,27 @@ router.get(
       });
     }
 
+    const portalRole = mapPortalRole(user.role);
+    const resolvedInstitution = user.institution || user.student_fakultas || null;
+
     return res.json({
+      success: true,
+      data: {
+        userId: user.id,
+        name: user.name,
+        email: user.email || null,
+        role: portalRole,
+        institution: resolvedInstitution
+      },
       user: {
         id: user.id,
         name: user.name,
         initials: user.initials,
+        email: user.email || null,
         role: user.role,
+        portalRole,
         prodi: user.prodi,
+        institution: resolvedInstitution,
         tipe: user.role === "mahasiswa" ? user.student_tipe : undefined,
         status: user.role === "mahasiswa" ? user.student_status : undefined,
         studentStatus: user.role === "mahasiswa" ? user.student_status : undefined
@@ -319,7 +461,7 @@ router.post(
 
     clearAuthCookies(res);
 
-    return res.json({ message: "Logged out" });
+    return res.json({ success: true, message: "Logged out" });
   })
 );
 

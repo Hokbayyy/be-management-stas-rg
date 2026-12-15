@@ -1122,6 +1122,22 @@ async function studentAccessLockMiddleware(req, res, next) {
     path.startsWith("/api/user-ui-state/") ||
     path === "/api/v1/user-ui-state" ||
     path.startsWith("/api/v1/user-ui-state/") ||
+    path === "/api/internal/events" ||
+    path.startsWith("/api/internal/events/") ||
+    path === "/api/v1/internal/events" ||
+    path.startsWith("/api/v1/internal/events/") ||
+    path === "/api/participant/events" ||
+    path.startsWith("/api/participant/events/") ||
+    path === "/api/v1/participant/events" ||
+    path.startsWith("/api/v1/participant/events/") ||
+    path.startsWith("/api/certificates/verify/") ||
+    path.startsWith("/api/v1/certificates/verify/") ||
+    path === "/api/support/tickets" ||
+    path === "/api/v1/support/tickets" ||
+    path === "/api/docs/event-portal" ||
+    path.startsWith("/api/docs/event-portal/") ||
+    path === "/api/v1/docs/event-portal" ||
+    path.startsWith("/api/v1/docs/event-portal/") ||
     (method === "GET" && (path === "/api/picket/managers/me" || path === "/api/v1/picket/managers/me")) ||
     (method === "GET" && (path === "/api/picket/students" || path === "/api/v1/picket/students")) ||
     (method === "GET" && (path === "/api/picket/student-days" || path === "/api/v1/picket/student-days")) ||

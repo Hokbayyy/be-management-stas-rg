@@ -106,10 +106,18 @@ var loginRateLimiter = rateLimit({
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { status: "error", message: "Terlalu banyak percobaan login. Coba lagi dalam 15 menit." },
+  message: { success: false, status: "error", message: "Terlalu banyak percobaan login. Coba lagi dalam 15 menit." },
   keyGenerator: function (req) {
-    return rateLimit.ipKeyGenerator(req.ip) + ":" + String(req.body && (req.body.identifier || req.body.email) || "").slice(0, 80);
+    return rateLimit.ipKeyGenerator(req.ip) + ":" + String(req.body && (req.body.login || req.body.identifier || req.body.email) || "").slice(0, 80);
   }
+});
+
+var registerRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, status: "error", message: "Terlalu banyak percobaan registrasi. Coba lagi dalam 15 menit." }
 });
 
 app.use(express.json({
@@ -126,6 +134,8 @@ app.use(express.static(path.join(__dirname, "public")));
 
 app.use("/api/auth/login", loginRateLimiter);
 app.use("/api/v1/auth/login", loginRateLimiter);
+app.use("/api/auth/register", registerRateLimiter);
+app.use("/api/v1/auth/register", registerRateLimiter);
 
 // ======================================================
 // JWT AUTH MIDDLEWARE
@@ -143,6 +153,8 @@ function isAuthPublicEndpoint(req) {
   return (
     req.path === "/api/auth/login" ||
     req.path === "/api/v1/auth/login" ||
+    req.path === "/api/auth/register" ||
+    req.path === "/api/v1/auth/register" ||
     req.path === "/api/auth/logout" ||
     req.path === "/api/v1/auth/logout"
   );

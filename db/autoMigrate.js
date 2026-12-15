@@ -113,6 +113,8 @@ async function autoMigrateDatabase(clientOrPool = pool, { log = console.log, sil
     await ensurePushTables();
     const { ensureWfhQuotaRequestsTable } = require("../utils/wfhQuotaBonus");
     await ensureWfhQuotaRequestsTable(clientOrPool);
+    const { ensureEventPortalTables } = require("../utils/eventPortalHelpers");
+    await ensureEventPortalTables(clientOrPool);
   } catch (err) {
     // ignore
   }

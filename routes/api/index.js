@@ -36,6 +36,10 @@ const reactivationsRouter = require("./reactivations");
 const evaluationsRouter = require("./evaluations");
 const surveysRouter = require("./surveys");
 const rbacRouter = require("./rbac");
+const adminEventsRouter = require("./adminEvents");
+const { createEventPortalUserRouter } = require("./eventPortalUserRoutes");
+const supportTicketsRouter = require("./supportTickets");
+const eventPortalDocsRouter = require("./eventPortalDocs");
 const { requireRoleStrict } = require("../../utils/roleGuard");
 
 const router = express.Router();
@@ -98,5 +102,12 @@ router.use("/reactivations", requireRoleStrict(["mahasiswa", "operator", "admin"
 router.use("/document-center", documentCenterRouter);
 router.use("/evaluations", evaluationsRouter);
 router.use("/surveys", surveysRouter);
+
+// STAS-RG Event Portal routes
+router.use("/admin/events", adminEventsRouter);
+router.use("/participant/events", createEventPortalUserRouter({ mode: "participant" }));
+router.use("/internal/events", createEventPortalUserRouter({ mode: "internal" }));
+router.use("/support", supportTicketsRouter);
+router.use("/docs/event-portal", eventPortalDocsRouter);
 
 module.exports = router;

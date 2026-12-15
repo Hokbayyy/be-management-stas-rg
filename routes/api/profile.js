@@ -2,6 +2,7 @@ const express = require("express");
 const asyncHandler = require("../../utils/asyncHandler");
 const { query } = require("../../db/pool");
 const bcrypt = require("bcrypt");
+const { z } = require("zod");
 const { requireSafeId } = require("../../utils/securityValidation");
 const { getJakartaMonthBounds } = require("../../utils/jakartaWeek");
 const fs = require("fs/promises");
@@ -14,8 +15,108 @@ const {
   getApprovedWfhBonusForStudent
 } = require("../../utils/wfhQuotaBonus");
 const { cleanupAlumniPicketData } = require("../../utils/picketService");
+const {
+  ensureEventPortalTables,
+  formatZodErrors,
+  mapPortalRole,
+  sanitizeOptionalText,
+  sanitizeText,
+  sendPortalError,
+  sendPortalSuccess
+} = require("../../utils/eventPortalHelpers");
 
 const router = express.Router();
+
+const portalProfileUpdateSchema = z.object({
+  name: z.string().trim().min(2, "Nama lengkap minimal 2 karakter").max(160),
+  whatsapp: z
+    .preprocess(
+      (v) => (v === "" || v == null ? null : String(v).trim()),
+      z
+        .string()
+        .regex(/^\+?[0-9][0-9\s-]{7,19}$/, "Format nomor WhatsApp tidak valid")
+        .nullable()
+    )
+    .optional(),
+  institution: z
+    .preprocess(
+      (v) => (v === "" || v == null ? null : String(v).trim()),
+      z.string().max(200, "Institusi maksimal 200 karakter").nullable()
+    )
+    .optional()
+});
+
+const portalPasswordChangeSchema = z
+  .object({
+    currentPassword: z.string().min(1, "Kata sandi saat ini wajib diisi").max(200),
+    newPassword: z.string().min(8, "Kata sandi baru minimal 8 karakter").max(200),
+    confirmPassword: z.string().min(1, "Konfirmasi kata sandi wajib diisi").max(200)
+  })
+  .superRefine((val, ctx) => {
+    if (val.newPassword !== val.confirmPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["confirmPassword"],
+        message: "Konfirmasi kata sandi tidak cocok"
+      });
+    }
+  });
+
+function enforceProfileOwnership(req, res, targetUserId) {
+  const requester = req.authUser;
+  if (!requester?.id) {
+    res.status(401).json({ success: false, message: "Autentikasi diperlukan." });
+    return false;
+  }
+  const role = String(requester.role || "").trim().toLowerCase();
+  const isOperator = role === "operator" || role === "admin";
+  const isSelf = String(requester.id) === String(targetUserId);
+  if (!isOperator && !isSelf) {
+    res.status(403).json({ success: false, message: "Akses ditolak." });
+    return false;
+  }
+  return true;
+}
+
+async function fetchPortalProfile(userId) {
+  const result = await query(
+    `
+    SELECT
+      u.id,
+      u.name,
+      u.email,
+      u.phone,
+      u.institution,
+      u.role,
+      COALESCE(u.is_verified, TRUE) AS is_verified,
+      s.phone AS student_phone,
+      s.fakultas AS student_fakultas,
+      (
+        SELECT COUNT(*)::int
+        FROM event_registrations er
+        WHERE er.user_id = u.id
+      ) AS events_count
+    FROM users u
+    LEFT JOIN students s ON s.user_id = u.id
+    WHERE u.id = $1
+    LIMIT 1
+    `,
+    [userId]
+  );
+
+  if (result.rowCount === 0) return null;
+  const row = result.rows[0];
+  return {
+    userId: row.id,
+    name: row.name,
+    email: row.email || null,
+    whatsapp: row.phone || row.student_phone || null,
+    institution: row.institution || row.student_fakultas || null,
+    role: mapPortalRole(row.role),
+    isVerified: Boolean(row.is_verified),
+    eventsCount: Number(row.events_count || 0)
+  };
+}
 
 const PROFILE_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/profile");
 const MAX_PROFILE_PHOTO_SIZE = 2 * 1024 * 1024;
@@ -321,6 +422,140 @@ async function saveProfilePhoto({ photoDataUrl, fileName }) {
   };
 }
 
+router.get(
+  "/",
+  asyncHandler(async (req, res) => {
+    if (!req.authUser?.id) {
+      return sendPortalError(res, 401, "Autentikasi diperlukan.");
+    }
+
+    await ensureEventPortalTables();
+    const profile = await fetchPortalProfile(req.authUser.id);
+    if (!profile) {
+      return sendPortalError(res, 404, "Profil pengguna tidak ditemukan.");
+    }
+
+    return sendPortalSuccess(res, profile);
+  })
+);
+
+router.patch(
+  "/",
+  asyncHandler(async (req, res) => {
+    if (!req.authUser?.id) {
+      return sendPortalError(res, 401, "Autentikasi diperlukan.");
+    }
+
+    await ensureEventPortalTables();
+
+    const validation = portalProfileUpdateSchema.safeParse(req.body || {});
+    if (!validation.success) {
+      return sendPortalError(res, 400, "Data profil tidak valid.", formatZodErrors(validation.error));
+    }
+
+    const cleanName = sanitizeText(validation.data.name);
+    if (cleanName.length < 2) {
+      return sendPortalError(res, 400, "Nama lengkap tidak valid.", {
+        fieldErrors: { name: ["Nama lengkap minimal 2 karakter"] }
+      });
+    }
+
+    const hasWhatsapp = hasOwn(req.body, "whatsapp");
+    const hasInstitution = hasOwn(req.body, "institution");
+    const cleanWhatsapp = hasWhatsapp && validation.data.whatsapp
+      ? sanitizeText(validation.data.whatsapp).replace(/\s+/g, "")
+      : null;
+    const cleanInstitution = hasInstitution
+      ? sanitizeOptionalText(validation.data.institution)
+      : null;
+    const initials = makeInitials(cleanName);
+
+    const updated = await query(
+      `
+      UPDATE users
+      SET
+        name = $2,
+        initials = COALESCE($3, initials),
+        phone = CASE WHEN $4::boolean THEN $5 ELSE phone END,
+        institution = CASE WHEN $6::boolean THEN $7 ELSE institution END,
+        updated_at = NOW()
+      WHERE id = $1
+      RETURNING id
+      `,
+      [
+        req.authUser.id,
+        cleanName,
+        initials,
+        hasWhatsapp,
+        cleanWhatsapp,
+        hasInstitution,
+        cleanInstitution
+      ]
+    );
+
+    if (updated.rowCount === 0) {
+      return sendPortalError(res, 404, "Pengguna tidak ditemukan.");
+    }
+
+    if (hasWhatsapp) {
+      await query(
+        `
+        UPDATE students
+        SET phone = $2, updated_at = NOW()
+        WHERE user_id = $1
+        `,
+        [req.authUser.id, cleanWhatsapp]
+      );
+    }
+
+    const profile = await fetchPortalProfile(req.authUser.id);
+    return sendPortalSuccess(res, profile);
+  })
+);
+
+router.patch(
+  "/password",
+  asyncHandler(async (req, res) => {
+    if (!req.authUser?.id) {
+      return sendPortalError(res, 401, "Autentikasi diperlukan.");
+    }
+
+    const validation = portalPasswordChangeSchema.safeParse(req.body || {});
+    if (!validation.success) {
+      return sendPortalError(res, 400, "Data kata sandi tidak valid.", formatZodErrors(validation.error));
+    }
+
+    const { currentPassword, newPassword } = validation.data;
+
+    const userRes = await query(
+      `SELECT id, password_hash FROM users WHERE id = $1 LIMIT 1`,
+      [req.authUser.id]
+    );
+
+    if (userRes.rowCount === 0) {
+      return sendPortalError(res, 404, "Pengguna tidak ditemukan.");
+    }
+
+    const existingHash = userRes.rows[0].password_hash;
+    const matched = existingHash ? await bcrypt.compare(currentPassword, existingHash) : false;
+    if (!matched) {
+      return sendPortalError(res, 401, "Kata sandi saat ini tidak sesuai.");
+    }
+
+    const nextHash = await bcrypt.hash(newPassword, 10);
+    await query(
+      `
+      UPDATE users
+      SET password_hash = $2, updated_at = NOW()
+      WHERE id = $1
+      `,
+      [req.authUser.id, nextHash]
+    );
+
+    return res.json({ success: true });
+  })
+);
+
 router.post(
   "/photo",
   asyncHandler(async (req, res) => {
@@ -335,6 +570,7 @@ router.post(
     }
 
     const safeUserId = requireSafeId(userId, "userId");
+    if (!enforceProfileOwnership(req, res, safeUserId)) return;
 
     const existingUser = await query(
       `
@@ -393,6 +629,7 @@ router.delete(
     await ensureProfileColumns();
 
     const userId = requireSafeId(req.params.userId, "userId");
+    if (!enforceProfileOwnership(req, res, userId)) return;
 
     const existingUser = await query(
       `
@@ -438,6 +675,7 @@ router.get(
     await ensureProfileColumns();
 
     const userId = requireSafeId(req.params.userId, "userId");
+    if (!enforceProfileOwnership(req, res, userId)) return;
     const monthBounds = getJakartaMonthBounds(new Date());
 
     const result = await query(
@@ -617,6 +855,7 @@ router.patch(
     await ensureProfileColumns();
 
     const userId = requireSafeId(req.params.userId, "userId");
+    if (!enforceProfileOwnership(req, res, userId)) return;
     const payload = req.body || {};
     const {
       name,

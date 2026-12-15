@@ -9,6 +9,13 @@ const crypto = require("crypto");
 const {
   buildResolvedProjectRoleSql
 } = require("../../utils/studentResearchRoleResolver");
+const {
+  ensureEventPortalTables,
+  sanitizeText,
+  sendPortalError,
+  sendPortalSuccess,
+  toIsoOrNull
+} = require("../../utils/eventPortalHelpers");
 
 const router = express.Router();
 const CERT_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/certificates");
@@ -95,6 +102,54 @@ async function saveCertificateFile(fileDataUrl, originalFileName) {
   await fs.writeFile(path.join(CERT_UPLOAD_DIR, finalName), buffer);
   return `/uploads/certificates/${finalName}`;
 }
+
+// Public Event Portal certificate verification: GET /api/certificates/verify/:ticketCode
+router.get(
+  "/verify/:ticketCode",
+  asyncHandler(async (req, res) => {
+    await ensureEventPortalTables();
+
+    const ticketCode = sanitizeText(req.params.ticketCode).toUpperCase();
+    if (!ticketCode) {
+      return sendPortalError(res, 400, "Kode tiket wajib diisi.");
+    }
+
+    const result = await query(
+      `
+      SELECT
+        er.ticket_code,
+        er.cert_published_at,
+        er.check_in_time,
+        er.registered_at,
+        u.name AS participant_name,
+        e.title AS event_title,
+        e.event_date
+      FROM event_registrations er
+      JOIN events e ON e.id = er.event_id
+      JOIN users u ON u.id = er.user_id
+      WHERE UPPER(er.ticket_code) = $1
+        AND er.status = 'ATTENDED'
+        AND er.cert_published = TRUE
+      LIMIT 1
+      `,
+      [ticketCode]
+    );
+
+    if (result.rowCount === 0) {
+      return sendPortalError(res, 404, "Sertifikat tidak ditemukan atau belum diterbitkan.");
+    }
+
+    const row = result.rows[0];
+    return sendPortalSuccess(res, {
+      valid: true,
+      ticketCode: row.ticket_code,
+      participantName: row.participant_name,
+      eventTitle: row.event_title,
+      eventDate: toIsoOrNull(row.event_date),
+      issuedAt: toIsoOrNull(row.cert_published_at || row.check_in_time || row.registered_at)
+    });
+  })
+);
 
 router.get(
   "/",

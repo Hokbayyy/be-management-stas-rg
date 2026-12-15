@@ -1,0 +1,1382 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "STAS-RG Event Portal API",
+    "version": "1.0.0",
+    "description": "Dokumentasi OpenAPI / Swagger khusus untuk endpoint STAS-RG Event Portal pada backend `be-management-stas-rg`.\n\n### Autentikasi\nAutentikasi menggunakan cookie HttpOnly `accessToken` (JWT yang divalidasi terhadap `jwt_sessions`) atau header `Authorization: Bearer <token>`.\n\n### Mapping Role\n- `operator` → `ADMIN_LAB` (Administrator lab / panitia event)\n- `mahasiswa` / `dosen` → `INTERNAL` (Civitas internal STAS-RG)\n- `external` → `EXTERNAL` (Peserta umum / eksternal)"
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "Server aktif saat ini (mendukung prefix /api dan /api/v1)"
+    }
+  ],
+  "tags": [
+    { "name": "Auth", "description": "Registrasi peserta eksternal, login, sesi aktif, dan logout" },
+    { "name": "Profile", "description": "Profil dan ubah kata sandi pengguna aktif" },
+    { "name": "Admin Events", "description": "Manajemen event, peserta, check-in manual, upload aset, ekspor CSV, dan sertifikat (khusus ADMIN_LAB)" },
+    { "name": "Participant Events", "description": "Katalog publik, registrasi, tiket saya, check-in QR, unduh sertifikat, dan pengingat" },
+    { "name": "Internal Events", "description": "Endpoint event khusus civitas internal (role INTERNAL)" },
+    { "name": "Certificates & Support", "description": "Verifikasi sertifikat publik dan tiket bantuan koreksi sertifikat" }
+  ],
+  "components": {
+    "securitySchemes": {
+      "cookieAuth": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "accessToken",
+        "description": "JWT HttpOnly cookie yang diset otomatis oleh POST /api/auth/login"
+      },
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Alternatif token JWT di header Authorization"
+      }
+    },
+    "schemas": {
+      "PortalRole": {
+        "type": "string",
+        "enum": ["ADMIN_LAB", "INTERNAL", "EXTERNAL"]
+      },
+      "EventCategory": {
+        "type": "string",
+        "enum": ["Seminar", "Workshop", "Open Mind Session", "Organisasi"]
+      },
+      "EventStatus": {
+        "type": "string",
+        "enum": ["PUBLISHED", "DRAFT"]
+      },
+      "RegistrationStatus": {
+        "type": "string",
+        "enum": ["REGISTERED", "ATTENDED"]
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "success": { "type": "boolean", "example": false },
+          "message": { "type": "string", "example": "Deskripsi error yang dapat ditampilkan ke pengguna" },
+          "errors": {
+            "type": "object",
+            "properties": {
+              "fieldErrors": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "required": ["success", "message"]
+      },
+      "ScheduleItem": {
+        "type": "object",
+        "properties": {
+          "time": { "type": "string", "example": "08.30 - 09.00" },
+          "title": { "type": "string", "example": "Registrasi Ulang & Check-In QR" },
+          "description": { "type": "string", "example": "Verifikasi kehadiran di pintu utama auditorium." },
+          "category": { "type": "string", "example": "Check-in" }
+        }
+      },
+      "AdminEvent": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid", "example": "7f9a3d10-9a0b-4c6e-9e2a-0123456789ab" },
+          "title": { "type": "string", "example": "Seminar Nasional Teknologi" },
+          "category": { "$ref": "#/components/schemas/EventCategory" },
+          "speaker": { "type": "string", "nullable": true, "example": "Prof. Dr. Ir. Hendra Wijaya" },
+          "eventDate": { "type": "string", "format": "date-time", "nullable": true, "example": "2026-10-18T02:00:00.000Z" },
+          "location": { "type": "string", "nullable": true, "example": "Auditorium Utama" },
+          "quota": { "type": "integer", "minimum": 1, "example": 200 },
+          "registered": { "type": "integer", "minimum": 0, "example": 45 },
+          "posterUrl": { "type": "string", "nullable": true, "example": "https://cdn.stas-rg.ac.id/posters/semnas.png" },
+          "certTemplateUrl": { "type": "string", "nullable": true, "example": "https://cdn.stas-rg.ac.id/certs/template.png" },
+          "certNamePosY": { "type": "number", "minimum": 0.3, "maximum": 0.7, "example": 0.54 },
+          "sessionQrToken": { "type": "string", "nullable": true, "example": "a1b2c3d4e5f6a1b2c3d4e5f6" },
+          "status": { "$ref": "#/components/schemas/EventStatus" },
+          "description": { "type": "string", "nullable": true },
+          "organizer": { "type": "string", "nullable": true, "example": "STAS-RG Research Group" },
+          "format": { "type": "string", "nullable": true, "example": "Hybrid Mode" },
+          "facilities": { "type": "string", "nullable": true, "example": "E-Sertifikat Resmi STAS-RG, Materi PPT/PDF" },
+          "schedule": { "type": "array", "items": { "$ref": "#/components/schemas/ScheduleItem" } },
+          "signerName": { "type": "string", "nullable": true },
+          "signerTitle": { "type": "string", "nullable": true },
+          "learningHours": { "type": "string", "nullable": true }
+        }
+      },
+      "EventCreateInput": {
+        "type": "object",
+        "required": ["title", "category", "quota", "status"],
+        "properties": {
+          "title": { "type": "string", "minLength": 3, "example": "Workshop Data Science" },
+          "category": { "$ref": "#/components/schemas/EventCategory" },
+          "speaker": { "type": "string", "nullable": true, "example": "Dr. Siti Nurhaliza" },
+          "eventDate": { "type": "string", "format": "date-time", "nullable": true, "example": "2026-04-14T06:00:00.000Z" },
+          "location": { "type": "string", "nullable": true, "example": "Lab Komputasi II" },
+          "quota": { "type": "integer", "minimum": 1, "example": 100 },
+          "posterUrl": { "type": "string", "nullable": true, "example": null },
+          "certTemplateUrl": { "type": "string", "nullable": true, "example": null },
+          "certNamePosY": { "type": "number", "minimum": 0.3, "maximum": 0.7, "default": 0.54, "example": 0.54 },
+          "sessionQrToken": { "type": "string", "nullable": true, "description": "Opsional. Jika kosong akan di-generate otomatis 24 karakter hex.", "example": "" },
+          "status": { "$ref": "#/components/schemas/EventStatus" },
+          "description": { "type": "string", "nullable": true },
+          "organizer": { "type": "string", "nullable": true },
+          "format": { "type": "string", "nullable": true },
+          "facilities": { "type": "string", "nullable": true },
+          "schedule": { "type": "array", "items": { "$ref": "#/components/schemas/ScheduleItem" } },
+          "signerName": { "type": "string", "nullable": true },
+          "signerTitle": { "type": "string", "nullable": true },
+          "learningHours": { "type": "string", "nullable": true }
+        }
+      },
+      "EventUpdateInput": {
+        "allOf": [
+          {
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+              "id": { "type": "string", "example": "7f9a3d10-9a0b-4c6e-9e2a-0123456789ab" }
+            }
+          },
+          { "$ref": "#/components/schemas/EventCreateInput" }
+        ]
+      },
+      "CatalogEvent": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "example": "7f9a3d10-9a0b-4c6e-9e2a-0123456789ab" },
+          "title": { "type": "string", "example": "Seminar Nasional Teknologi" },
+          "category": { "$ref": "#/components/schemas/EventCategory" },
+          "speaker": { "type": "string", "nullable": true, "example": "Prof. Dr. Ir. Hendra Wijaya" },
+          "eventDate": { "type": "string", "format": "date-time", "nullable": true, "example": "2026-10-18T02:00:00.000Z" },
+          "location": { "type": "string", "nullable": true, "example": "Auditorium Utama" },
+          "quota": { "type": "integer", "example": 200 },
+          "remaining": { "type": "integer", "example": 120 },
+          "posterUrl": { "type": "string", "nullable": true, "example": "https://cdn.stas-rg.ac.id/posters/semnas.png" }
+        }
+      },
+      "EventDetail": {
+        "allOf": [
+          { "$ref": "#/components/schemas/CatalogEvent" },
+          {
+            "type": "object",
+            "properties": {
+              "description": { "type": "string", "nullable": true, "example": "Diseminasi temuan riset mutakhir..." },
+              "organizer": { "type": "string", "nullable": true, "example": "STAS-RG Research Group" },
+              "format": { "type": "string", "nullable": true, "example": "Hybrid Mode" },
+              "facilities": { "type": "string", "nullable": true, "example": "E-Sertifikat Resmi STAS-RG, Materi PPT/PDF" },
+              "schedule": { "type": "array", "items": { "$ref": "#/components/schemas/ScheduleItem" } },
+              "signerName": { "type": "string", "nullable": true },
+              "signerTitle": { "type": "string", "nullable": true },
+              "learningHours": { "type": "string", "nullable": true }
+            }
+          }
+        ]
+      },
+      "Attendee": {
+        "type": "object",
+        "properties": {
+          "registrationId": { "type": "string", "example": "reg_001" },
+          "name": { "type": "string", "example": "Dr. Ahmad Fajar, M.Sc." },
+          "contact": { "type": "string", "nullable": true, "example": "ahmad.fajar@email.com" },
+          "institution": { "type": "string", "nullable": true, "example": "Departemen Sains Komputasi & Data" },
+          "status": { "$ref": "#/components/schemas/RegistrationStatus" },
+          "registeredAt": { "type": "string", "format": "date-time", "example": "2026-10-01T08:15:00.000Z" },
+          "checkInTime": { "type": "string", "format": "date-time", "nullable": true, "example": "2026-10-18T01:47:00.000Z" }
+        }
+      },
+      "RegistrationSummary": {
+        "type": "object",
+        "properties": {
+          "eventId": { "type": "string", "example": "7f9a3d10-9a0b-4c6e-9e2a-0123456789ab" },
+          "title": { "type": "string", "example": "Seminar Nasional Teknologi" },
+          "ticketCode": { "type": "string", "example": "A1B2C3D4" },
+          "status": { "$ref": "#/components/schemas/RegistrationStatus" },
+          "checkInTime": { "type": "string", "format": "date-time", "nullable": true, "example": null },
+          "certPublished": { "type": "boolean", "example": false }
+        }
+      },
+      "MyTicket": {
+        "allOf": [
+          { "$ref": "#/components/schemas/RegistrationSummary" },
+          {
+            "type": "object",
+            "properties": {
+              "eventDate": { "type": "string", "format": "date-time", "nullable": true, "example": "2026-10-18T02:00:00.000Z" },
+              "location": { "type": "string", "nullable": true, "example": "Auditorium Utama" },
+              "category": { "$ref": "#/components/schemas/EventCategory" },
+              "speaker": { "type": "string", "nullable": true, "example": "Prof. Dr. Ir. Hendra Wijaya" },
+              "registeredAt": { "type": "string", "format": "date-time", "example": "2026-10-01T08:15:00.000Z" },
+              "certTemplateUrl": { "type": "string", "nullable": true },
+              "certNamePosY": { "type": "number", "example": 0.54 }
+            }
+          }
+        ]
+      },
+      "CheckInResult": {
+        "type": "object",
+        "properties": {
+          "eventId": { "type": "string", "example": "7f9a3d10-9a0b-4c6e-9e2a-0123456789ab" },
+          "ticketCode": { "type": "string", "example": "A1B2C3D4" },
+          "status": { "type": "string", "example": "ATTENDED" },
+          "checkInTime": { "type": "string", "format": "date-time", "example": "2026-10-18T01:47:00.000Z" },
+          "certPublished": { "type": "boolean", "example": false }
+        }
+      },
+      "AuthUserData": {
+        "type": "object",
+        "properties": {
+          "userId": { "type": "string", "example": "usr_123456" },
+          "name": { "type": "string", "example": "Dr. Ahmad Fajar, M.Sc." },
+          "email": { "type": "string", "nullable": true, "example": "ahmad.fajar@email.com" },
+          "role": { "$ref": "#/components/schemas/PortalRole" },
+          "institution": { "type": "string", "nullable": true, "example": "Departemen Sains Komputasi & Data" }
+        }
+      },
+      "UserProfile": {
+        "type": "object",
+        "properties": {
+          "userId": { "type": "string", "example": "usr_123456" },
+          "name": { "type": "string", "example": "Dr. Ahmad Fajar, M.Sc." },
+          "email": { "type": "string", "nullable": true, "example": "ahmad.fajar@email.com" },
+          "whatsapp": { "type": "string", "nullable": true, "example": "081234567890" },
+          "institution": { "type": "string", "nullable": true, "example": "Departemen Sains Komputasi & Data" },
+          "role": { "$ref": "#/components/schemas/PortalRole" },
+          "isVerified": { "type": "boolean", "example": true },
+          "eventsCount": { "type": "integer", "example": 2 }
+        }
+      },
+      "VerifyCertificate": {
+        "type": "object",
+        "properties": {
+          "valid": { "type": "boolean", "example": true },
+          "ticketCode": { "type": "string", "example": "A1B2C3D4" },
+          "participantName": { "type": "string", "example": "Dr. Ahmad Fajar, M.Sc." },
+          "eventTitle": { "type": "string", "example": "Seminar Nasional Teknologi" },
+          "eventDate": { "type": "string", "format": "date-time", "nullable": true, "example": "2026-10-18T02:00:00.000Z" },
+          "issuedAt": { "type": "string", "format": "date-time", "example": "2026-10-18T09:30:00.000Z" }
+        }
+      },
+      "SupportTicket": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "example": "tkt_a1b2c3d4e5f6" },
+          "certificateCode": { "type": "string", "example": "SERT-2026-STAS-0891" },
+          "status": { "type": "string", "enum": ["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"], "example": "OPEN" },
+          "createdAt": { "type": "string", "format": "date-time", "example": "2026-10-19T03:00:00.000Z" }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Validasi payload / query gagal",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } }
+        }
+      },
+      "Unauthorized": {
+        "description": "Belum terautentikasi atau bukan ADMIN_LAB pada endpoint admin",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } }
+        }
+      },
+      "Forbidden": {
+        "description": "Akses ditolak (role tidak sesuai / bukan pemilik sumber daya / sertifikat belum memenuhi syarat)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } }
+        }
+      },
+      "NotFound": {
+        "description": "Data tidak ditemukan",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } }
+        }
+      },
+      "Conflict": {
+        "description": "Konflik data (email duplikat, sudah terdaftar, atau kuota penuh)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/auth/register": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Pendaftaran akun peserta eksternal",
+        "description": "Membuat akun baru dengan role `EXTERNAL` (`external` di DB).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name", "email", "whatsapp", "institution", "password"],
+                "properties": {
+                  "name": { "type": "string", "minLength": 2, "example": "Dr. Ahmad Fajar, M.Sc." },
+                  "email": { "type": "string", "format": "email", "example": "ahmad.fajar@email.com" },
+                  "whatsapp": { "type": "string", "example": "+6281234567890" },
+                  "institution": { "type": "string", "example": "Universitas Indonesia" },
+                  "password": { "type": "string", "minLength": 8, "example": "PasswordRahasia123" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Akun berhasil dibuat",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "userId": { "type": "string" },
+                        "name": { "type": "string" },
+                        "email": { "type": "string" },
+                        "whatsapp": { "type": "string" },
+                        "institution": { "type": "string" },
+                        "role": { "type": "string", "example": "EXTERNAL" },
+                        "isVerified": { "type": "boolean", "example": true }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Login pengguna (Email / Username / NIM / NIP)",
+        "description": "Memverifikasi kredensial dan mengatur cookie HttpOnly `accessToken` (1 jam, atau 30 hari bila `remember: true`). Respons bersifat aditif agar kompatibel dengan `ms.stas-rg.com`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["password"],
+                "properties": {
+                  "login": { "type": "string", "description": "Email, username, NIM, atau NIP (juga menerima `identifier` / `email`)", "example": "ahmad.fajar@email.com" },
+                  "password": { "type": "string", "example": "PasswordRahasia123" },
+                  "remember": { "type": "boolean", "default": false, "example": true }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Login berhasil",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/AuthUserData" },
+                    "token": { "type": "string", "description": "JWT access token" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "tags": ["Auth"],
+        "summary": "Ambil sesi pengguna aktif",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Data sesi aktif",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/AuthUserData" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Logout dan hapus sesi aktif",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Berhasil logout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "message": { "type": "string", "example": "Logged out" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profile": {
+      "get": {
+        "tags": ["Profile"],
+        "summary": "Ambil profil pengguna aktif",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Data profil",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/UserProfile" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "patch": {
+        "tags": ["Profile"],
+        "summary": "Perbarui informasi pribadi (email read-only)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                  "name": { "type": "string", "minLength": 2, "example": "Dr. Ahmad Fajar, M.Sc." },
+                  "whatsapp": { "type": "string", "nullable": true, "example": "081234567890" },
+                  "institution": { "type": "string", "nullable": true, "example": "Departemen Sains Komputasi & Data" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Profil berhasil diperbarui",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/UserProfile" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/profile/password": {
+      "patch": {
+        "tags": ["Profile"],
+        "summary": "Perbarui kata sandi pengguna aktif",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["currentPassword", "newPassword", "confirmPassword"],
+                "properties": {
+                  "currentPassword": { "type": "string", "example": "PasswordLama123" },
+                  "newPassword": { "type": "string", "minLength": 8, "example": "PasswordBaru456" },
+                  "confirmPassword": { "type": "string", "minLength": 8, "example": "PasswordBaru456" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Kata sandi berhasil diperbarui",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": { "success": { "type": "boolean", "example": true } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/admin/events/manage": {
+      "get": {
+        "tags": ["Admin Events"],
+        "summary": "List semua event (termasuk DRAFT & jumlah pendaftar)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Daftar event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/AdminEvent" } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "post": {
+        "tags": ["Admin Events"],
+        "summary": "Buat event baru",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/EventCreateInput" } }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Event berhasil dibuat",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/AdminEvent" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "put": {
+        "tags": ["Admin Events"],
+        "summary": "Perbarui event",
+        "description": "Jika `sessionQrToken` kosong/tidak dikirim, token yang tersimpan di DB dipertahankan.",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/EventUpdateInput" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Event berhasil diperbarui",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/AdminEvent" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "tags": ["Admin Events"],
+        "summary": "Hapus event beserta registrasi terkait",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string", "example": "7f9a3d10-9a0b-4c6e-9e2a-0123456789ab" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Event dihapus",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": { "success": { "type": "boolean", "example": true } }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/admin/events/attendees": {
+      "get": {
+        "tags": ["Admin Events"],
+        "summary": "Daftar peserta event",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "parameters": [
+          { "name": "eventId", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Daftar peserta",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/Attendee" } }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/admin/events/attendees/export": {
+      "get": {
+        "tags": ["Admin Events"],
+        "summary": "Ekspor daftar kehadiran event (CSV)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "parameters": [
+          { "name": "eventId", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "File CSV peserta",
+            "content": {
+              "text/csv": { "schema": { "type": "string", "format": "binary" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/admin/events/manual-checkin": {
+      "patch": {
+        "tags": ["Admin Events"],
+        "summary": "Check-in manual peserta oleh admin",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["registrationId"],
+                "properties": { "registrationId": { "type": "string", "example": "reg_001" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Peserta berhasil ditandai ATTENDED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "type": "object" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/admin/events/publish-cert": {
+      "post": {
+        "tags": ["Admin Events"],
+        "summary": "Terbitkan e-sertifikat massal (khusus status ATTENDED)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["eventId"],
+                "properties": { "eventId": { "type": "string", "example": "7f9a3d10-9a0b-4c6e-9e2a-0123456789ab" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Jumlah sertifikat yang diterbitkan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "published": { "type": "integer", "example": 142 }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/admin/events/upload": {
+      "post": {
+        "tags": ["Admin Events"],
+        "summary": "Upload aset event (poster PNG/JPG max 5MB atau template sertifikat PNG/JPG/PDF max 10MB)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["file", "type"],
+                "properties": {
+                  "file": { "type": "string", "format": "binary" },
+                  "type": { "type": "string", "enum": ["poster", "certTemplate"] }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "File berhasil diunggah",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "url": { "type": "string", "example": "https://ms.stas-rg.com/uploads/events/1770000-template.png" },
+                        "filename": { "type": "string", "example": "1770000-template.png" },
+                        "mimeType": { "type": "string", "example": "image/png" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/admin/events/cert-preview": {
+      "get": {
+        "tags": ["Admin Events"],
+        "summary": "Unduh sample PDF preview sertifikat (A4 Landscape)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "parameters": [
+          { "name": "eventId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "posY", "in": "query", "required": false, "schema": { "type": "number", "minimum": 0.3, "maximum": 0.7, "example": 0.54 } },
+          { "name": "sampleName", "in": "query", "required": false, "schema": { "type": "string", "example": "Dr. Ahmad Fajar, M.Sc." } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Binary PDF preview sertifikat",
+            "content": {
+              "application/pdf": { "schema": { "type": "string", "format": "binary" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/participant/events/catalog": {
+      "get": {
+        "tags": ["Participant Events"],
+        "summary": "Katalog event publik (status PUBLISHED)",
+        "responses": {
+          "200": {
+            "description": "Daftar event publik",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/CatalogEvent" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/participant/events/{id}": {
+      "get": {
+        "tags": ["Participant Events"],
+        "summary": "Detail event publik (status PUBLISHED)",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Detail event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/EventDetail" }
+                  }
+                }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/participant/events/register": {
+      "post": {
+        "tags": ["Participant Events"],
+        "summary": "Daftar event (transaksi DB + lock kuota)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["eventId"],
+                "properties": { "eventId": { "type": "string", "example": "7f9a3d10-9a0b-4c6e-9e2a-0123456789ab" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Berhasil terdaftar",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/RegistrationSummary" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/participant/events/my-tickets": {
+      "get": {
+        "tags": ["Participant Events"],
+        "summary": "Daftar tiket / event saya",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Daftar tiket peserta",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/MyTicket" } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/participant/events/check-in": {
+      "post": {
+        "tags": ["Participant Events"],
+        "summary": "Check-in QR presensi peserta",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["ticketCode", "sessionQrToken"],
+                "properties": {
+                  "ticketCode": { "type": "string", "example": "A1B2C3D4" },
+                  "sessionQrToken": { "type": "string", "example": "a1b2c3d4e5f6a1b2c3d4e5f6" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Check-in berhasil",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/CheckInResult" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/participant/events/download-cert": {
+      "get": {
+        "tags": ["Participant Events"],
+        "summary": "Unduh e-sertifikat PDF (A4 Landscape, anti-IDOR)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "parameters": [
+          { "name": "ticketCode", "in": "query", "required": true, "schema": { "type": "string", "example": "A1B2C3D4" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Binary PDF e-sertifikat",
+            "content": {
+              "application/pdf": { "schema": { "type": "string", "format": "binary" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/participant/events/cert-reminder": {
+      "post": {
+        "tags": ["Participant Events"],
+        "summary": "Aktifkan/nonaktifkan pengingat penerbitan sertifikat",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["ticketCode", "enabled"],
+                "properties": {
+                  "ticketCode": { "type": "string", "example": "A1B2C3D4" },
+                  "enabled": { "type": "boolean", "example": true }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Pengaturan pengingat disimpan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "ticketCode": { "type": "string", "example": "A1B2C3D4" },
+                        "enabled": { "type": "boolean", "example": true }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/internal/events/catalog": {
+      "get": {
+        "tags": ["Internal Events"],
+        "summary": "Katalog event (khusus INTERNAL)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Daftar event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/CatalogEvent" } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/internal/events/{id}": {
+      "get": {
+        "tags": ["Internal Events"],
+        "summary": "Detail event (khusus INTERNAL)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Detail event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/EventDetail" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/internal/events/register": {
+      "post": {
+        "tags": ["Internal Events"],
+        "summary": "Daftar event (khusus INTERNAL)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["eventId"],
+                "properties": { "eventId": { "type": "string", "example": "7f9a3d10-9a0b-4c6e-9e2a-0123456789ab" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Berhasil terdaftar",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/RegistrationSummary" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/internal/events/my-tickets": {
+      "get": {
+        "tags": ["Internal Events"],
+        "summary": "Daftar tiket / event saya (khusus INTERNAL)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Daftar tiket",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/MyTicket" } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/internal/events/check-in": {
+      "post": {
+        "tags": ["Internal Events"],
+        "summary": "Check-in QR presensi (khusus INTERNAL)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["ticketCode", "sessionQrToken"],
+                "properties": {
+                  "ticketCode": { "type": "string", "example": "A1B2C3D4" },
+                  "sessionQrToken": { "type": "string", "example": "a1b2c3d4e5f6a1b2c3d4e5f6" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Check-in berhasil",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/CheckInResult" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/internal/events/download-cert": {
+      "get": {
+        "tags": ["Internal Events"],
+        "summary": "Unduh e-sertifikat PDF (khusus INTERNAL)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "parameters": [
+          { "name": "ticketCode", "in": "query", "required": true, "schema": { "type": "string", "example": "A1B2C3D4" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Binary PDF e-sertifikat",
+            "content": {
+              "application/pdf": { "schema": { "type": "string", "format": "binary" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/internal/events/cert-reminder": {
+      "post": {
+        "tags": ["Internal Events"],
+        "summary": "Aktifkan/nonaktifkan pengingat sertifikat (khusus INTERNAL)",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["ticketCode", "enabled"],
+                "properties": {
+                  "ticketCode": { "type": "string", "example": "A1B2C3D4" },
+                  "enabled": { "type": "boolean", "example": true }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Pengaturan pengingat disimpan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "ticketCode": { "type": "string", "example": "A1B2C3D4" },
+                        "enabled": { "type": "boolean", "example": true }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/certificates/verify/{ticketCode}": {
+      "get": {
+        "tags": ["Certificates & Support"],
+        "summary": "Verifikasi keaslian e-sertifikat secara publik",
+        "parameters": [
+          { "name": "ticketCode", "in": "path", "required": true, "schema": { "type": "string", "example": "A1B2C3D4" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sertifikat valid dan telah diterbitkan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/VerifyCertificate" }
+                  }
+                }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/support/tickets": {
+      "post": {
+        "tags": ["Certificates & Support"],
+        "summary": "Kirim tiket bantuan / koreksi sertifikat",
+        "security": [{ "cookieAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["certificateCode", "description"],
+                "properties": {
+                  "certificateCode": { "type": "string", "example": "SERT-2026-STAS-0891" },
+                  "description": { "type": "string", "example": "Mohon perbaikan gelar belakang pada e-sertifikat menjadi M.Sc." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Tiket bantuan berhasil dibuat",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "data": { "$ref": "#/components/schemas/SupportTicket" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    }
+  }
+}
