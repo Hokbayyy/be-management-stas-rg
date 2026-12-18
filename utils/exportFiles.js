@@ -1,6 +1,9 @@
 const fs = require("fs");
 const path = require("path");
-const zlib = require("zlib");
+const { PDFDocument, PDFName, StandardFonts } = require("pdf-lib");
+const { buildDrawings } = require("./exportDrawings");
+const SIGNATURE_SPACE = 84;
+const letterhead = fs.readFileSync(path.join(__dirname, "../resources/exports/kop-stas-rg.png"));
 
 const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const CSV_MIME = "text/csv; charset=utf-8";
@@ -19,7 +22,17 @@ function csvEscape(value) {
     : str;
 }
 
-function buildCsvBuffer(headers, rows, headerRows = null) {
+function buildCsvBuffer(headers, rows, headerRows = null, printer = null) {
+  if (printer) {
+    const labels = ["Dicetak oleh", "Jabatan pencetak", "Waktu cetak"];
+    const values = [printer.name, printer.position, printer.printedAt].map(value =>
+      /^[=+@-]/.test(value) ? "'" + value : value
+    );
+    headerRows = (headerRows?.length ? headerRows : [headers]).map((row, i) =>
+      [...row, ...(i === 0 ? labels : ["", "", ""])]
+    );
+    rows = rows.map(row => [...row, ...values]);
+  }
   const normalizedHeaderRows = Array.isArray(headerRows) && headerRows.length ? headerRows : [headers];
   const csvRows = rows.map((row) => row.map((cell) => csvEscape(cell)).join(","));
   const csvHeaders = normalizedHeaderRows.map((row) => row.map((cell) => csvEscape(cell)).join(","));
@@ -60,7 +73,9 @@ function computeColumnWidths(headers, rows, headerRows, maxColumns) {
       ...dataRows.map((row) => getDisplayWidth(row[columnIndex]))
     );
 
-    if (columnIndex === 0) {
+    const numbered = headers[0] === "No.";
+    if (numbered && columnIndex === 0) return Math.max(5, maxLength + 2);
+    if (columnIndex === (numbered ? 1 : 0)) {
       return Math.max(18, Math.min(42, maxLength + 2));
     }
 
@@ -68,7 +83,7 @@ function computeColumnWidths(headers, rows, headerRows, maxColumns) {
   });
 }
 
-function buildSheetXml(headers, rows, headerRows = null, merges = []) {
+function buildSheetXml({ headers, rows, headerRows, merges, title, printer }) {
   const normalizedHeaderRows = Array.isArray(headerRows) && headerRows.length ? headerRows : [headers];
   const dataRows = [...normalizedHeaderRows, ...rows];
   const maxColumns = Math.max(
@@ -78,8 +93,37 @@ function buildSheetXml(headers, rows, headerRows = null, merges = []) {
     1
   );
   const lastColumn = columnLetter(maxColumns - 1);
-  const lastRow = Math.max(dataRows.length, 1);
+
   const columnWidths = computeColumnWidths(headers, rows, normalizedHeaderRows, maxColumns);
+  const images = [];
+  const heights = new Map();
+  const sheetMerges = [];
+  if (printer) {
+    const intro = [];
+    if (printer.showLetterhead) {
+      const width = Math.min(850, columnWidths.reduce((sum, width) => sum + width * 7, 0));
+      images.push({ name: "kop", data: letterhead, row: 0, width, height: 68 });
+      heights.set(0, 58);
+      intro.push([]);
+    }
+    intro.push([title], [`Dicetak oleh: ${printer.name}`]);
+    if (printer.position) intro.push([`Jabatan: ${printer.position}`]);
+    intro.push([`Waktu cetak: ${printer.printedAt}`], []);
+    for (const ref of merges) {
+      sheetMerges.push(ref.replace(/\d+/g, n => String(Number(n) + intro.length)));
+    }
+    dataRows.unshift(...intro);
+    if (printer.signature) {
+      dataRows.push([]);
+      images.push({ name: "tanda-tangan", data: printer.signature, row: dataRows.length, width: 190, height: 74 });
+      heights.set(dataRows.length, 60);
+      dataRows.push([], [printer.name]);
+      if (printer.position) dataRows.push([printer.position]);
+    }
+  } else {
+    sheetMerges.push(...merges);
+  }
+  const lastRow = Math.max(dataRows.length, 1);
   const colsXml = `<cols>${columnWidths
     .map((width, index) => `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`)
     .join("")}</cols>`;
@@ -95,26 +139,32 @@ function buildSheetXml(headers, rows, headerRows = null, merges = []) {
           return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEscape(cell)}</t></is></c>`;
         })
         .join("");
-      return `<row r="${rowIndex + 1}">${cells}</row>`;
+      const height = heights.has(rowIndex) ? ` ht="${heights.get(rowIndex)}" customHeight="1"` : "";
+      return `<row r="${rowIndex + 1}"${height}>${cells}</row>`;
     })
     .join("");
 
-  const mergeXml = Array.isArray(merges) && merges.length
-    ? `<mergeCells count="${merges.length}">${merges.map((ref) => `<mergeCell ref="${xmlEscape(ref)}"/>`).join("")}</mergeCells>`
+  const mergeXml = sheetMerges.length
+    ? `<mergeCells count="${sheetMerges.length}">${sheetMerges.map((ref) => `<mergeCell ref="${xmlEscape(ref)}"/>`).join("")}</mergeCells>`
     : "";
 
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  ${printer ? '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>' : ""}
   <dimension ref="A1:${lastColumn}${lastRow}"/>
   <sheetViews><sheetView workbookViewId="0"/></sheetViews>
   <sheetFormatPr defaultRowHeight="15"/>
   ${colsXml}
   <sheetData>${rowXml}</sheetData>
   ${mergeXml}
+  ${printer ? '<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>' : ""}
+  ${images.length ? '<drawing xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1"/>' : ""}
 </worksheet>`;
+  return { xml, images };
 }
 
-function buildXlsxFiles({ sheetName, headers, rows, title, headerRows = null, merges = [] }) {
+function buildXlsxFiles({ sheetName, headers, rows, title, headerRows = null, merges = [], printer }) {
+  const { xml, images } = buildSheetXml({ headers, rows, headerRows, merges, printer, title });
   const safeSheetName = xmlEscape((sheetName || "Sheet1").slice(0, 31) || "Sheet1");
   const safeTitle = xmlEscape(title || sheetName || "Export");
   const createdAt = new Date().toISOString();
@@ -126,6 +176,8 @@ function buildXlsxFiles({ sheetName, headers, rows, title, headerRows = null, me
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
+  ${images.length ? `<Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>` : ""}
   <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
   <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
   <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
@@ -214,8 +266,9 @@ function buildXlsxFiles({ sheetName, headers, rows, title, headerRows = null, me
     },
     {
       name: "xl/worksheets/sheet1.xml",
-      data: Buffer.from(buildSheetXml(headers, rows, headerRows, merges), "utf8")
-    }
+      data: xml
+    },
+    ...buildDrawings(images)
   ];
 }
 
@@ -318,8 +371,8 @@ function createZipBuffer(files) {
   return Buffer.concat([...localParts, centralDirectory, endRecord]);
 }
 
-function buildXlsxBuffer({ title, headers, rows, sheetName, headerRows = null, merges = [] }) {
-  return createZipBuffer(buildXlsxFiles({ title, headers, rows, sheetName, headerRows, merges }));
+function buildXlsxBuffer(options) {
+  return createZipBuffer(buildXlsxFiles(options));
 }
 
 function toPdfLiteralString(value) {
@@ -328,7 +381,8 @@ function toPdfLiteralString(value) {
     .replace(/\(/g, "\\(")
     .replace(/\)/g, "\\)")
     .replace(/[\r\n\t]/g, " ")
-    .replace(/[^\x20-\x7E]/g, "?")})`;
+    .replace(/[^\x20-\x7E\xA0-\xFF]/g, "?")
+    .replace(/[\xA0-\xFF]/g, char => "\\" + char.charCodeAt(0).toString(8))})`;
 }
 
 function stripLineBreaks(value) {
@@ -370,16 +424,6 @@ function wrapText(value, cellWidth, fontSize) {
 
   if (current) lines.push(current);
   return lines.length ? lines : [""];
-}
-
-// Compute the pixel height required for a data row given its wrapped lines.
-function computeWrappedRowHeight(row, columnWidths, cellPadding, rowFontSize, lineHeight, minHeight) {
-  let maxLines = 1;
-  row.forEach((cell, index) => {
-    const innerWidth = Math.max(8, (columnWidths[index] || 50) - cellPadding * 2);
-    maxLines = Math.max(maxLines, wrapText(cell, innerWidth, rowFontSize).length);
-  });
-  return Math.max(minHeight, maxLines * lineHeight + cellPadding * 2);
 }
 
 function computePdfColumnWidths(headers, rows, totalWidth, columnWeights = []) {
@@ -447,7 +491,7 @@ function buildPdfTablePage({
   cursorY -= 22;
 
   commands.push(buildPdfTextCommand({
-    text: `Dibuat: ${generatedAt}`,
+    text: generatedAt,
     x: margins.left,
     y: cursorY,
     font: "F1",
@@ -510,15 +554,13 @@ function buildPdfTablePage({
     commands.push(buildPdfRectCommand(margins.left, rowBottomY, usableWidth, rowH, 0.4));
 
     let cellX = margins.left;
-    row.forEach((cell, index) => {
+    row.forEach((lines, index) => {
       const width = columnWidths[index];
       if (index > 0) {
         commands.push(`${cellX.toFixed(2)} ${rowBottomY.toFixed(2)} m ${cellX.toFixed(2)} ${rowTopY.toFixed(2)} l S`);
       }
 
       // Render wrapped lines top-to-bottom within the cell
-      const innerWidth = Math.max(8, width - cellPadding * 2);
-      const lines = wrapText(cell, innerWidth, rowFontSize);
       lines.forEach((line, lineIdx) => {
         const textY = rowTopY - cellPadding - (rowFontSize - 1) - lineIdx * lineHeight;
         if (textY >= rowBottomY + 1) {
@@ -541,7 +583,7 @@ function buildPdfTablePage({
   return commands.join("\n");
 }
 
-function getPdfTableConfig({ headers, rows, columnWeights = [], headerRows = null, metadata = [], filtersSummary = [] }) {
+function getPdfTableConfig({ headers, rows, printer, columnWeights = [], headerRows = null, metadata = [], filtersSummary = [] }) {
   const pageWidth = 842;
   const pageHeight = 595;
   const columnCount = Math.max(headers.length, 1);
@@ -555,16 +597,16 @@ function getPdfTableConfig({ headers, rows, columnWeights = [], headerRows = nul
   const LINE_HEIGHT = Math.max(6, ROW_FONT_SIZE + 2);
   const MIN_ROW_HEIGHT = Math.max(12, ROW_FONT_SIZE + CELL_PADDING * 2 + 2);
 
-  const generatedAt = new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
-  const headerMetadata = metadata.length ? metadata : filtersSummary;
+  if (printer?.showLetterhead) margins.top += 76;
+  if (printer?.signature) margins.bottom += SIGNATURE_SPACE;
+  const headerMetadata = [...(metadata.length ? metadata : filtersSummary)];
+  if (printer) {
+    const identity = [printer.name, printer.position].filter(Boolean).join(" - ");
+    headerMetadata.unshift(...wrapText(`Dicetak oleh: ${identity}`, 675, 10));
+  }
   const normalizedHeaderRows = Array.isArray(headerRows) && headerRows.length ? headerRows : [headers];
   const usableWidth = pageWidth - margins.left - margins.right;
   const columnWidths = computePdfColumnWidths(headers, rows, usableWidth, columnWeights);
-
-  // Pre-compute each row's pixel height based on wrapped content
-  const allRowHeights = rows.map((row) =>
-    computeWrappedRowHeight(row, columnWidths, CELL_PADDING, ROW_FONT_SIZE, LINE_HEIGHT, MIN_ROW_HEIGHT)
-  );
 
   // Height budget per page: title block + metadata lines + table header
   const titleBlockH = 22 + 16 + 8;
@@ -580,43 +622,46 @@ function getPdfTableConfig({ headers, rows, columnWeights = [], headerRows = nul
     cellPadding: CELL_PADDING,
     lineHeight: LINE_HEIGHT,
     columnWidths,
-    rowHeights: allRowHeights,
+    minRowHeight: MIN_ROW_HEIGHT,
     headerMetadata,
     normalizedHeaderRows,
     availableBodyH
   };
 }
 
-function paginateRows(rows, rowHeights, availableBodyH) {
-  const pageChunks = [];
-  const pageChunkHeights = [];
+function paginateRows(rows, config) {
+  const { availableBodyH, rowFontSize, cellPadding, columnWidths, lineHeight, minRowHeight } = config;
+  const maxLines = Math.max(1, Math.floor((availableBodyH - 2 * cellPadding) / lineHeight));
+  let page = { rows: [], rowHeights: [] };
+  const pages = [page];
+  let remaining = availableBodyH;
 
-  if (rows.length === 0) {
-    pageChunks.push([]);
-    pageChunkHeights.push([]);
-  } else {
-    let offset = 0;
-    while (offset < rows.length) {
-      let accumulated = 0;
-      let count = 0;
-      while (offset + count < rows.length) {
-        const h = rowHeights[offset + count];
-        if (count > 0 && accumulated + h > availableBodyH) break;
-        accumulated += h;
-        count++;
+  for (const row of rows) {
+    const cells = row.map((value, index) =>
+      wrapText(value, Math.max(8, (columnWidths[index] || 50) - 2 * cellPadding), rowFontSize)
+    );
+    // Split long entries across pages so text cannot run into the signature.
+    const lineCount = Math.max(1, ...cells.map(lines => lines.length));
+    for (let start = 0; start < lineCount; start += maxLines) {
+      const count = Math.min(maxLines, lineCount - start);
+      const height = Math.max(minRowHeight, count * lineHeight + 2 * cellPadding);
+      if (page.rows.length && height > remaining) {
+        page = { rows: [], rowHeights: [] };
+        pages.push(page);
+        remaining = availableBodyH;
       }
-      count = Math.max(1, count);
-      pageChunks.push(rows.slice(offset, offset + count));
-      pageChunkHeights.push(rowHeights.slice(offset, offset + count));
-      offset += count;
+      page.rows.push(cells.map(lines => lines.slice(start, start + count)));
+      page.rowHeights.push(height);
+      remaining -= height;
     }
   }
-
-  return { pageChunks, pageChunkHeights };
+  return pages;
 }
 
-function buildPdfBuffer({ title, headers, rows, filtersSummary = [], metadata = [], columnWeights = [], headerRows = null, sections = null }) {
-  const generatedAt = new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
+async function buildPdfBuffer({ title, headers, rows, printer, filtersSummary = [], metadata = [], columnWeights = [], headerRows = null, sections = null }) {
+  const generatedAt = printer
+    ? `Waktu cetak: ${printer.printedAt}`
+    : `Dibuat: ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })}`;
   const pdfSections = Array.isArray(sections) && sections.length
     ? sections
     : [{
@@ -634,6 +679,7 @@ function buildPdfBuffer({ title, headers, rows, filtersSummary = [], metadata = 
     const sectionHeaders = section.headers || headers;
     const sectionRows = section.rows || [];
     const config = getPdfTableConfig({
+      printer,
       headers: sectionHeaders,
       rows: sectionRows,
       columnWeights: section.columnWeights || columnWeights,
@@ -641,40 +687,24 @@ function buildPdfBuffer({ title, headers, rows, filtersSummary = [], metadata = 
       metadata: section.metadata || metadata,
       filtersSummary: section.filtersSummary || filtersSummary
     });
-    const { pageChunks, pageChunkHeights } = paginateRows(sectionRows, config.rowHeights, config.availableBodyH);
-
-    pageChunks.forEach((chunk, sectionPageIndex) => {
+    paginateRows(sectionRows, config).forEach((chunk, sectionPageIndex) => {
       pagePlans.push({
         title: section.title || title,
         headers: sectionHeaders,
-        rows: chunk,
-        rowHeights: pageChunkHeights[sectionPageIndex],
+        ...chunk,
         pageIndex: sectionPageIndex,
         config
       });
     });
   });
 
-  const objects = [];
-  objects.push("<< /Type /Catalog /Pages 2 0 R >>");
-
-  const pageObjectNumbers = [];
-  const contentObjectNumbers = [];
-  let nextObjectNumber = 5;
-
-  pagePlans.forEach(() => {
-    pageObjectNumbers.push(nextObjectNumber);
-    contentObjectNumbers.push(nextObjectNumber + 1);
-    nextObjectNumber += 2;
-  });
-
-  objects.push(`<< /Type /Pages /Kids [${pageObjectNumbers.map((num) => `${num} 0 R`).join(" ")}] /Count ${pageObjectNumbers.length} >>`);
-  objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
-  objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>");
+  const pdf = await PDFDocument.create();
+  const normal = await pdf.embedFont(StandardFonts.Helvetica);
+  const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const kop = printer?.showLetterhead ? await pdf.embedPng(letterhead) : null;
+  const signature = printer?.signature ? await pdf.embedPng(printer.signature) : null;
 
   pagePlans.forEach((plan, index) => {
-    const pageObjectNumber = pageObjectNumbers[index];
-    const contentObjectNumber = contentObjectNumbers[index];
     const { config } = plan;
     const stream = buildPdfTablePage({
       title: plan.title,
@@ -693,30 +723,28 @@ function buildPdfBuffer({ title, headers, rows, filtersSummary = [], metadata = 
       cellPadding: config.cellPadding,
       lineHeight: config.lineHeight
     });
-    const contentBuffer = Buffer.from(stream, "utf8");
+    const page = pdf.addPage([config.pageWidth, config.pageHeight]);
+    page.node.setFontDictionary(PDFName.of("F1"), normal.ref);
+    page.node.setFontDictionary(PDFName.of("F2"), bold.ref);
+    page.node.addContentStream(pdf.context.register(pdf.context.flateStream(stream)));
 
-    objects[pageObjectNumber - 1] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${config.pageWidth} ${config.pageHeight}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${contentObjectNumber} 0 R >>`;
-    objects[contentObjectNumber - 1] = `<< /Length ${contentBuffer.length} >>\nstream\n${stream}\nendstream`;
+    if (kop) {
+      const width = config.pageWidth - 2 * config.margins.left;
+      const height = width * kop.height / kop.width;
+      page.drawImage(kop, { x: config.margins.left, y: config.pageHeight - height - 14, width, height });
+    }
+    if (signature && index === pagePlans.length - 1) {
+      const size = signature.scaleToFit(150, 50);
+      const center = config.pageWidth - config.margins.right - 130;
+      const bottom = config.margins.bottom - SIGNATURE_SPACE;
+      page.drawImage(signature, { x: center - size.width / 2, y: bottom + 16, ...size });
+      const name = printer.name.replace(/[^ -~\xA0-\xFF]/g, "?");
+      const fontSize = Math.min(10, 250 / bold.widthOfTextAtSize(name, 1));
+      page.drawText(name, { x: center - bold.widthOfTextAtSize(name, fontSize) / 2, y: bottom, font: bold, size: fontSize });
+    }
   });
 
-  const pdfParts = ["%PDF-1.4\n"];
-  const offsets = [0];
-
-  objects.forEach((objectBody, index) => {
-    offsets.push(Buffer.byteLength(pdfParts.join(""), "utf8"));
-    pdfParts.push(`${index + 1} 0 obj\n${objectBody}\nendobj\n`);
-  });
-
-  const xrefOffset = Buffer.byteLength(pdfParts.join(""), "utf8");
-  const xrefEntries = [`0000000000 65535 f `];
-  for (let i = 1; i < offsets.length; i += 1) {
-    xrefEntries.push(`${String(offsets[i]).padStart(10, "0")} 00000 n `);
-  }
-
-  pdfParts.push(`xref\n0 ${objects.length + 1}\n${xrefEntries.join("\n")}\n`);
-  pdfParts.push(`trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`);
-
-  return Buffer.from(pdfParts.join(""), "utf8");
+  return Buffer.from(await pdf.save());
 }
 
 module.exports = {

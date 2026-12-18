@@ -12,6 +12,7 @@ const {
   PDF_MIME,
   XLSX_MIME
 } = require("../../utils/exportFiles");
+const { getPrinterProfile, resolvePrinter, savePrinterProfile, printTime } = require("../../utils/exportPrinter");
 const { requireSafeId } = require("../../utils/securityValidation");
 
 const router = express.Router();
@@ -426,23 +427,10 @@ function getAttendanceSheetTimePair(item) {
   };
 }
 
-function buildAttendanceSheetHeaders(sheetDates = null) {
-  if (Array.isArray(sheetDates) && sheetDates.length) {
-    const headers = ["NAMA"];
-    sheetDates.forEach((isoDate) => {
-      const label = formatAttendanceSheetHeaderDate(isoDate, headers.length);
-      headers.push(`${label} Masuk`, `${label} Keluar`);
-    });
-    headers.push("TOTAL");
-    return headers;
-  }
+const DAILY_ATTENDANCE_HEADERS = ["No.", "Nama", "NIM", "Tanggal", "Status", "Check-in", "Check-out"];
 
-  const headers = ["NAMA"];
-  for (let day = 1; day <= 5; day += 1) {
-    headers.push(`${day} Masuk`, `${day} Keluar`);
-  }
-  headers.push("TOTAL");
-  return headers;
+function attendanceColumnWeights(dayCount) {
+  return [0.4, 2.2, ...Array(dayCount * 2).fill(0.72), 0.75];
 }
 
 function formatAttendanceSheetHeaderDate(isoDate, fallbackIndex) {
@@ -452,8 +440,8 @@ function formatAttendanceSheetHeaderDate(isoDate, fallbackIndex) {
 }
 
 function buildAttendanceSheetHeaderRowsForDates(sheetDates, minimumDayColumns = 0) {
-  const dateRow = ["NAMA"];
-  const timeRow = [""];
+  const dateRow = ["No.", "NAMA"];
+  const timeRow = ["", ""];
   const columnCount = Math.max(Array.isArray(sheetDates) ? sheetDates.length : 0, minimumDayColumns);
 
   for (let index = 0; index < columnCount; index += 1) {
@@ -471,21 +459,21 @@ function buildAttendanceSheetHeaderRowsForDates(sheetDates, minimumDayColumns = 
 function buildAttendanceSheetHeadersFromRows(headerRows) {
   const [dateRow, timeRow] = headerRows;
   return dateRow.map((value, index) => {
-    if (index === 0 || index === dateRow.length - 1) return value;
+    if (index < 2 || index === dateRow.length - 1) return value;
     return [value, timeRow[index]].filter(Boolean).join(" ");
   });
 }
 
 function buildAttendanceSheetMerges(sheetDates) {
-  const merges = ["A1:A2"];
-  const columnCount = Math.max(Array.isArray(sheetDates) ? sheetDates.length : 0, 1);
+  const merges = ["A1:A2", "B1:B2"];
+  const columnCount = sheetDates.length;
   for (let index = 0; index < columnCount; index += 1) {
-    const startColumnIndex = 1 + index * 2;
+    const startColumnIndex = 2 + index * 2;
     const start = columnLetterForExport(startColumnIndex);
     const end = columnLetterForExport(startColumnIndex + 1);
     merges.push(`${start}1:${end}1`);
   }
-  const totalColumn = columnLetterForExport(1 + columnCount * 2);
+  const totalColumn = columnLetterForExport(2 + columnCount * 2);
   merges.push(`${totalColumn}1:${totalColumn}2`);
   return merges;
 }
@@ -547,6 +535,7 @@ function buildAttendanceWeekMetadata(request, context, weekDates, weekIndex) {
 }
 
 function sendFile(res, payload) {
+  res.setHeader("Cache-Control", "private, no-store");
   res.setHeader("Content-Type", payload.mimeType);
   res.setHeader("Content-Disposition", `attachment; filename="${payload.filename}"`);
   res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
@@ -554,15 +543,17 @@ function sendFile(res, payload) {
   res.send(payload.buffer);
 }
 
-function buildFilePayload({ definition, format, headers, rows, filtersSummary, pdfOptions = {}, headerRows = null, xlsxMerges = [], pdfSections = null }) {
-  const stamp = new Date().toISOString().slice(0, 10);
+async function buildFilePayload({ definition, printer, format, headers, rows, filtersSummary, pdfOptions = {}, headerRows = null, xlsxMerges = [], pdfSections = null }) {
+  const now = new Date();
+  const stamp = now.toLocaleDateString("sv-SE", { timeZone: "Asia/Jakarta" });
+  if (printer) printer.printedAt = printTime(now);
   const filenameBase = `${slugify(definition.fileBaseName || definition.title)}-${stamp}`;
 
   if (format === "csv") {
     return {
       filename: `${filenameBase}.csv`,
       mimeType: CSV_MIME,
-      buffer: buildCsvBuffer(headers, rows, headerRows)
+      buffer: buildCsvBuffer(headers, rows, headerRows, printer)
     };
   }
 
@@ -571,6 +562,7 @@ function buildFilePayload({ definition, format, headers, rows, filtersSummary, p
       filename: `${filenameBase}.xlsx`,
       mimeType: XLSX_MIME,
       buffer: buildXlsxBuffer({
+        printer,
         title: definition.title,
         sheetName: definition.sheetName || definition.title,
         headers,
@@ -584,7 +576,8 @@ function buildFilePayload({ definition, format, headers, rows, filtersSummary, p
   return {
     filename: `${filenameBase}.pdf`,
     mimeType: PDF_MIME,
-    buffer: buildPdfBuffer({
+    buffer: await buildPdfBuffer({
+      printer,
       title: definition.title,
       headers,
       rows,
@@ -608,17 +601,13 @@ const EXPORT_DEFINITIONS = {
       if (context.student) {
         return {
           metadata: buildCommonPdfMetadata(request, context),
-          columnWeights: [1.4, 1.05, 1.1, 1.2, 0.95, 0.95]
+          columnWeights: [0.32, 1.4, 1.05, 1.1, 1.2, 0.95, 0.95]
         };
       }
 
       return {
         metadata: buildAttendanceSheetMetadata(request, context),
-        columnWeights: [
-          2.2,
-          ...getAttendanceSheetDates(request.startDate, request.endDate).flatMap(() => [0.72, 0.72]),
-          0.75
-        ]
+        columnWeights: attendanceColumnWeights(getAttendanceSheetDates(request.startDate, request.endDate).length)
       };
     },
     normalizeRequest(request) {
@@ -666,12 +655,7 @@ const EXPORT_DEFINITIONS = {
       );
 
       if (studentsResult.rowCount === 0) {
-        return {
-          headers: singleStudentMode
-            ? ["Nama", "NIM", "Tanggal", "Status", "Check-in", "Check-out"]
-            : buildAttendanceSheetHeaders(),
-          rows: []
-        };
+        return { rows: [] };
       }
 
       const studentIds = studentsResult.rows.map((row) => row.id);
@@ -736,7 +720,6 @@ const EXPORT_DEFINITIONS = {
           holidays: attendanceRules.holidays,
           excludeHolidaysFromWorkdays: attendanceRules.excludeHolidaysFromWorkdays !== false
         });
-        studentHistories.set(student.id, history);
 
         if (singleStudentMode) {
           history.forEach((item) => {
@@ -749,7 +732,8 @@ const EXPORT_DEFINITIONS = {
               item.out
             ]);
           });
-          continue;
+        } else {
+          studentHistories.set(student.id, new Map(history.map(item => [item.isoDate, item])));
         }
       }
 
@@ -763,8 +747,8 @@ const EXPORT_DEFINITIONS = {
         return {
           title: "Rekap Kehadiran",
           sheetName: "Kehadiran",
-          headers: ["Nama", "NIM", "Tanggal", "Status", "Check-in", "Check-out"],
-          rows
+          headers: DAILY_ATTENDANCE_HEADERS,
+          rows: rows.map((row, index) => [index + 1, ...row])
         };
       }
 
@@ -775,58 +759,34 @@ const EXPORT_DEFINITIONS = {
       const attendanceSheetHeaders = buildAttendanceSheetHeadersFromRows(attendanceHeaderRows);
       const attendanceSheetMerges = buildAttendanceSheetMerges(sheetDates);
 
-      studentsResult.rows.forEach((student) => {
-        const history = studentHistories.get(student.id) || [];
-        const historyByDate = new Map(history.map((item) => [item.isoDate, item]));
-        const row = [student.name];
-        let total = 0;
-
-        sheetDates.forEach((isoDate) => {
-          const { checkIn, checkOut, present } = getAttendanceSheetTimePair(historyByDate.get(isoDate));
-          if (present) total += 1;
-          row.push(checkIn, checkOut);
+      // Use one roster for all weeks so the student numbers stay stable across pages.
+      const roster = studentsResult.rows.slice().sort((a, b) => a.name.localeCompare(b.name, "id"));
+      function attendanceRows(dates, minimumDays = 0) {
+        return roster.map((student, index) => {
+          const history = studentHistories.get(student.id);
+          const row = [index + 1, student.name];
+          let total = 0;
+          for (const date of dates) {
+            const { checkIn, checkOut, present } = getAttendanceSheetTimePair(history.get(date));
+            if (present) total += 1;
+            row.push(checkIn, checkOut);
+          }
+          for (let day = dates.length; day < minimumDays; day++) row.push("", "");
+          row.push(total);
+          return row;
         });
-
-        row.push(total);
-        rows.push(row);
-      });
-
-      rows.sort((left, right) => String(left[0]).localeCompare(String(right[0]), "id"));
+      }
 
       weekSections.forEach((weekDates, weekIndex) => {
         const headerRows = buildAttendanceSheetHeaderRowsForDates(weekDates, 5);
         const headers = buildAttendanceSheetHeadersFromRows(headerRows);
-        const sectionRows = [];
-
-        studentsResult.rows.forEach((student) => {
-          const history = studentHistories.get(student.id) || [];
-          const historyByDate = new Map(history.map((item) => [item.isoDate, item]));
-          const row = [student.name];
-          let total = 0;
-
-          weekDates.forEach((isoDate) => {
-            const { checkIn, checkOut, present } = getAttendanceSheetTimePair(historyByDate.get(isoDate));
-            if (present) total += 1;
-            row.push(checkIn, checkOut);
-          });
-
-          while (row.length < headers.length - 1) {
-            row.push("", "");
-          }
-
-          row.push(total);
-          sectionRows.push(row);
-        });
-
-        sectionRows.sort((left, right) => String(left[0]).localeCompare(String(right[0]), "id"));
-
         pdfSections.push({
           title: "ABSENSI RISET COE STAS-RG 2025/2026",
           metadata: buildAttendanceWeekMetadata(request, context, weekDates, weekIndex),
           headers,
           headerRows,
-          rows: sectionRows,
-          columnWeights: [2.2, ...weekDates.flatMap(() => [0.72, 0.72]), 0.75]
+          rows: attendanceRows(weekDates, 5),
+          columnWeights: attendanceColumnWeights(5)
         });
       });
 
@@ -835,7 +795,7 @@ const EXPORT_DEFINITIONS = {
         headerRows: attendanceHeaderRows,
         xlsxMerges: attendanceSheetMerges,
         pdfSections,
-        rows
+        rows: attendanceRows(sheetDates)
       };
     }
   },
@@ -1607,6 +1567,9 @@ async function handleExport(req, res, typeOverride) {
       : request;
     assertSupportedFilters(definition, normalizedRequest);
 
+    const printer = req.method === "POST"
+      ? await resolvePrinter(req.authUser.id, request.format, req.body?.printer)
+      : null;
     const context = await resolveFilterContext(normalizedRequest);
     const resolvedRequest = context.student
       ? { ...normalizedRequest, studentId: context.student.id }
@@ -1623,7 +1586,8 @@ async function handleExport(req, res, typeOverride) {
       sheetName: dataset.sheetName || definition.sheetName
     };
 
-    const payload = buildFilePayload({
+    const payload = await buildFilePayload({
+      printer,
       definition: outputDefinition,
       format: resolvedRequest.format,
       headers: dataset.headers,
@@ -1637,6 +1601,7 @@ async function handleExport(req, res, typeOverride) {
       pdfSections: dataset.pdfSections || null
     });
 
+    if (printer?.saveProfile) await savePrinterProfile(req.authUser.id, printer);
     sendFile(res, payload);
   } catch (error) {
     if (!error.status && !error.statusCode) {
@@ -1648,6 +1613,15 @@ async function handleExport(req, res, typeOverride) {
     throw error;
   }
 }
+
+router.get("/printer-profile", asyncHandler(async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  res.json(await getPrinterProfile(req.authUser));
+}));
+
+router.post("/custom", asyncHandler(async (req, res) => {
+  await handleExport(req, res);
+}));
 
 router.get(
   "/custom",
