@@ -24,7 +24,23 @@ const {
   getWfhBonusRules
 } = require("../../utils/wfhQuotaBonus");
 
+const {
+  validStart, readHistory, computeHistory, issuePreview, matchesPreview, insertAllocations
+} = require("../../utils/wfhOvertimeHistory");
+
 const router = express.Router();
+const HISTORY_FIELDS = new Set([
+  "claimType", "overtimeFrom", "previewToken", "projectId", "projectName", "urgencyCategory",
+  "workSummary", "deliverableOutput", "blockersNextSteps", "supportingLink", "evidenceDataUrl", "evidenceName"
+]);
+
+const allocationStatus = `(
+  SELECT r.status FROM wfh_overtime_allocations a
+  JOIN wfh_quota_requests r ON r.id = a.request_id
+  WHERE a.attendance_record_id = attendance_records.id AND r.student_id = attendance_records.student_id
+    AND r.status IN ('Menunggu','Disetujui')
+  ORDER BY (r.status = 'Disetujui') DESC LIMIT 1
+)`;
 
 const EVIDENCE_UPLOAD_DIR = path.join(
   __dirname,
@@ -135,11 +151,6 @@ function validateEvidencePayload(fileDataUrl, originalFileName) {
 async function writeEvidenceFile(validated) {
   await fs.mkdir(EVIDENCE_UPLOAD_DIR, { recursive: true });
   await fs.writeFile(path.join(EVIDENCE_UPLOAD_DIR, validated.storedFileName), validated.buffer);
-  return {
-    evidenceUrl: validated.evidenceUrl,
-    evidenceName: validated.evidenceName,
-    evidenceMimeType: validated.evidenceMimeType
-  };
 }
 
 async function removeEvidenceFile(evidenceUrl) {
@@ -179,7 +190,7 @@ function validateSupportingLink(value) {
   return trimmed;
 }
 
-async function resolveActiveMagangStudent(studentIdOrUserId, executor = query) {
+async function resolveActiveMagangStudent(studentIdOrUserId, allowStudentId = false) {
   const lookup = String(studentIdOrUserId || "").trim();
   if (!lookup) {
     const error = new Error("Autentikasi mahasiswa diperlukan.");
@@ -187,8 +198,7 @@ async function resolveActiveMagangStudent(studentIdOrUserId, executor = query) {
     throw error;
   }
 
-  const run = typeof executor === "function" ? executor : (sql, params) => executor.query(sql, params);
-  const result = await run(
+  const result = await query(
     `
     SELECT s.id, s.user_id, s.nim, s.tipe, s.status, COALESCE(s.wfh_quota, 0)::int AS wfh_quota, u.name
     FROM students s
@@ -207,6 +217,9 @@ async function resolveActiveMagangStudent(studentIdOrUserId, executor = query) {
   }
 
   const student = result.rows[0];
+  if (!allowStudentId && student.user_id !== lookup) {
+    throw Object.assign(new Error("Data mahasiswa tidak ditemukan."), { statusCode: 404 });
+  }
   if (String(student.status || "").trim() !== "Aktif") {
     const error = new Error("Fitur pengajuan tambahan kuota WFH hanya untuk mahasiswa aktif.");
     error.statusCode = 403;
@@ -224,6 +237,12 @@ async function resolveActiveMagangStudent(studentIdOrUserId, executor = query) {
   return student;
 }
 
+function claimPeriod(item) {
+  return item.claimType === "overtime_history"
+    ? `periode ${item.overtimeFrom} sampai ${item.overtimeThrough}`
+    : `absensi ${item.attendanceDate}`;
+}
+
 function mapRequestRow(row) {
   return {
     id: row.id,
@@ -232,7 +251,12 @@ function mapRequestRow(row) {
     nim: row.nim || null,
     tipe: row.tipe || null,
     attendanceRecordId: row.attendance_record_id,
-    attendanceDate: row.attendance_date_text || String(row.attendance_date || "").slice(0, 10),
+    attendanceDate: row.attendance_date_text || null,
+    ...(row.claim_type === "overtime_history" ? {
+      overtimeFrom: row.overtime_from,
+      overtimeThrough: row.overtime_through,
+      overtimeSessions: row.overtime_sessions || []
+    } : {}),
     targetMonth: row.target_month,
     claimType: row.claim_type,
     requestedDays: Number(row.requested_days || 1),
@@ -241,7 +265,9 @@ function mapRequestRow(row) {
     checkIn: formatAttendanceTime(row.check_in_at),
     checkOut: formatAttendanceTime(row.check_out_at),
     totalWorkHours: Number(row.total_work_hours || 0),
-    overtimeHours: Number(row.overtime_hours || 0),
+    overtimeHours: row.claim_type === "overtime_history"
+      ? (row.overtime_sessions || []).reduce((sum, session) => sum + session.minutes, 0) / 60
+      : Number(row.overtime_hours || 0),
     autoCheckout: Boolean(row.auto_checkout),
     checkoutSource: row.checkout_source || null,
     projectId: row.project_id || null,
@@ -273,6 +299,12 @@ const REQUEST_SELECT_SQL = `
     s.tipe,
     wqr.attendance_record_id,
     TO_CHAR(wqr.attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
+    TO_CHAR(wqr.overtime_from, 'YYYY-MM-DD') AS overtime_from,
+    TO_CHAR(wqr.overtime_through, 'YYYY-MM-DD') AS overtime_through,
+    (SELECT json_agg(json_build_object(
+        'attendanceDate', to_char(a.attendance_date, 'YYYY-MM-DD'), 'minutes', a.minutes
+      ) ORDER BY a.attendance_date, a.check_in_at, a.attendance_record_id)
+      FROM wfh_overtime_allocations a WHERE a.request_id = wqr.id) AS overtime_sessions,
     wqr.target_month,
     wqr.claim_type,
     wqr.requested_days,
@@ -324,6 +356,7 @@ router.param("id", (req, res, next, value) => {
 router.get(
   "/eligible-sessions",
   asyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
     const role = extractRole(req);
     if (!["mahasiswa", "operator", "admin"].includes(role)) {
       return res.status(403).json({ message: "Akses ditolak." });
@@ -337,7 +370,7 @@ router.get(
       if (!lookupId) {
         return res.status(400).json({ message: "studentId wajib diisi." });
       }
-      student = await resolveActiveMagangStudent(lookupId);
+      student = await resolveActiveMagangStudent(lookupId, isAdminOrOperator(role));
     } catch (error) {
       return res.status(error.statusCode || 403).json({
         message: error.message,
@@ -345,9 +378,14 @@ router.get(
       });
     }
 
-    const settings = await getSettingsAsync();
+    const settings = await getSettingsAsync(pool);
     const rules = getWfhBonusRules(settings);
     const todayIso = getJakartaDateIso();
+    const from = req.query.overtimeFrom;
+    if (from !== undefined && (role !== "mahasiswa" || Object.keys(req.query).some(key => key !== "overtimeFrom") ||
+        !validStart(from, todayIso))) {
+      return res.status(400).json({ message: "Gunakan hanya overtimeFrom (YYYY-MM-DD) sampai hari ini untuk akun mahasiswa sendiri." });
+    }
     const targetMonth = todayIso.slice(0, 7);
     const monthStartIso = `${targetMonth}-01`;
     const windowStartIso = maxIsoDate(monthStartIso, addIsoDays(todayIso, -rules.wfhBonusClaimWindowDays));
@@ -361,7 +399,8 @@ router.get(
                check_in_at,
                check_out_at,
                auto_checkout,
-               checkout_source
+               checkout_source,
+               ${allocationStatus} AS allocated_status
         FROM attendance_records
         WHERE student_id = $1
           AND attendance_date >= $2::date
@@ -403,7 +442,7 @@ router.get(
     const capReached = monthlyBonusUsed + monthlyBonusPending >= maxMonthlyBonusDays;
 
     const sessions = (attendanceResult.rows || []).map((record) => {
-      const existingStatus = statusByAttendanceId.get(record.id) || null;
+      const existingStatus = record.allocated_status || statusByAttendanceId.get(record.id) || null;
       const evaluation = evaluateSessionEligibility({
         record,
         settings,
@@ -439,7 +478,17 @@ router.get(
       };
     });
 
+    let overtimePreview;
+    if (from !== undefined) {
+      const records = await readHistory(pool, student.id, from, todayIso);
+      overtimePreview = issuePreview(computeHistory({
+        studentId: student.id, userId: student.user_id, from, today: todayIso, settings, records,
+        used: monthlyBonusUsed, pending: monthlyBonusPending
+      }));
+    }
     res.json({
+      manualOvertimeEnabled: true,
+      ...(overtimePreview ? { overtimePreview } : {}),
       targetMonth,
       monthlyBonusUsed,
       monthlyBonusPending,
@@ -501,8 +550,8 @@ router.get(
 
     if (req.query.claimType) {
       const claimTypeFilter = String(req.query.claimType).trim().toLowerCase();
-      if (!["overtime", "holiday"].includes(claimTypeFilter)) {
-        return res.status(400).json({ message: "Filter claimType harus overtime atau holiday." });
+      if (!["overtime", "holiday", "overtime_history"].includes(claimTypeFilter)) {
+        return res.status(400).json({ message: "Filter claimType harus overtime, holiday, atau overtime_history." });
       }
       params.push(claimTypeFilter);
       conditions.push(`wqr.claim_type = $${params.length}`);
@@ -549,10 +598,19 @@ router.post(
 
     const body = req.body || {};
     const rawAttendanceRecordId = body.attendanceRecordId ?? body.attendance_record_id;
-    if (!rawAttendanceRecordId) {
+    const historyClaim = body.claimType === "overtime_history";
+    if (historyClaim) {
+      if (Object.keys(body).some(key => !HISTORY_FIELDS.has(key) ||
+          (body[key] != null && typeof body[key] !== "string")) || Object.keys(req.query || {}).length ||
+          !validStart(body.overtimeFrom, getJakartaDateIso()) || !body.previewToken) {
+        return res.status(400).json({ message: "Gunakan tanggal mulai yang valid dan token pratinjau tanpa data sesi tambahan." });
+      }
+    } else if (Object.hasOwn(body, "overtimeFrom") || Object.hasOwn(body, "previewToken")) {
+      return res.status(400).json({ message: "Jangan gabungkan klaim per sesi dan akumulasi lembur." });
+    } else if (!rawAttendanceRecordId) {
       return res.status(400).json({ message: "attendanceRecordId wajib diisi." });
     }
-    const attendanceRecordId = requireSafeId(String(rawAttendanceRecordId), "attendanceRecordId");
+    const attendanceRecordId = historyClaim ? null : requireSafeId(String(rawAttendanceRecordId), "attendanceRecordId");
 
     const urgencyCategory = String(body.urgencyCategory ?? body.urgency_category ?? "").trim();
     if (!URGENCY_CATEGORIES.includes(urgencyCategory)) {
@@ -626,97 +684,96 @@ router.post(
       return res.status(error.statusCode || 400).json({ message: error.message });
     }
 
-    const attendanceResult = await query(
-      `
-      SELECT id,
-             student_id,
-             TO_CHAR(attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
-             status,
-             check_in_at,
-             check_out_at,
-             auto_checkout,
-             checkout_source
-      FROM attendance_records
-      WHERE id = $1
-        AND student_id = $2
-      LIMIT 1
-      `,
-      [attendanceRecordId, student.id]
-    );
-
-    if (attendanceResult.rowCount === 0) {
-      return res.status(404).json({ message: "Sesi absensi tidak ditemukan." });
-    }
-
-    const settings = await getSettingsAsync();
-    const rules = getWfhBonusRules(settings);
-    const todayIso = getJakartaDateIso();
-    const evaluation = evaluateSessionEligibility({
-      record: attendanceResult.rows[0],
-      settings,
-      todayIso
-    });
-
-    if (!evaluation.eligible) {
-      return res.status(400).json({
-        message: evaluation.ineligibleReason,
-        code: evaluation.ineligibleCode
-      });
-    }
-
-    const uploadedEvidence = await writeEvidenceFile(validatedEvidence);
     const requestId = `WFHREQ-${Date.now()}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-
     const client = await pool.connect();
-    let createdItem = null;
+    let createdItem;
+    let evidencePath;
     try {
       await client.query("BEGIN");
-
-      // Serialize per-student monthly quota checks against concurrent submissions
-      await client.query(`SELECT id FROM students WHERE id = $1 FOR UPDATE`, [student.id]);
-
-      const existingSessionClaim = await client.query(
-        `
-        SELECT id, status
-        FROM wfh_quota_requests
-        WHERE student_id = $1
-          AND attendance_record_id = $2
-          AND status IN ('Menunggu', 'Disetujui')
-        LIMIT 1
-        `,
-        [student.id, attendanceRecordId]
+      const locked = await client.query(
+        "SELECT id, user_id, tipe, status FROM students WHERE id = $1 FOR UPDATE", [student.id]
       );
-
-      if (existingSessionClaim.rowCount > 0) {
+      const owner = locked.rows[0];
+      if (!owner || owner.user_id !== req.authUser.id || String(owner.status).trim() !== "Aktif" ||
+          String(owner.tipe).trim().toLowerCase() !== "magang") {
         await client.query("ROLLBACK");
-        await removeEvidenceFile(uploadedEvidence.evidenceUrl);
-        return res.status(409).json({
-          message: "Sesi absensi ini sudah memiliki pengajuan aktif atau disetujui.",
-          code: "DUPLICATE_SESSION_CLAIM"
-        });
+        return res.status(403).json({ message: "Hanya mahasiswa Magang aktif yang dapat mengajukan." });
       }
 
-      const monthlyUsageResult = await client.query(
-        `
-        SELECT COALESCE(SUM(requested_days), 0)::int AS total_days
-        FROM wfh_quota_requests
-        WHERE student_id = $1
-          AND target_month = $2
-          AND status IN ('Menunggu', 'Disetujui')
-        `,
-        [student.id, evaluation.targetMonth]
+      const settings = await getSettingsAsync(client);
+      const rules = getWfhBonusRules(settings);
+      const todayIso = getJakartaDateIso();
+      const targetMonth = todayIso.slice(0, 7);
+      const usage = await client.query(
+        `SELECT COALESCE(SUM(requested_days), 0)::int AS total_days,
+                COALESCE(SUM(requested_days) FILTER (WHERE status = 'Disetujui'), 0)::int AS approved
+         FROM wfh_quota_requests WHERE student_id = $1 AND target_month = $2
+           AND status IN ('Menunggu', 'Disetujui')`, [student.id, targetMonth]
       );
+      const { total_days: totalDays, approved } = usage.rows[0];
+      let evaluation;
+      let allocations;
+      let requestedDays = 1;
 
-      const usedOrPendingDays = Number(monthlyUsageResult.rows[0]?.total_days || 0);
-      if (usedOrPendingDays + 1 > rules.wfhBonusMaxMonthlyDays) {
-        await client.query("ROLLBACK");
-        await removeEvidenceFile(uploadedEvidence.evidenceUrl);
-        return res.status(400).json({
-          message: `Batas maksimal pengajuan tambahan WFH bulan ini (${rules.wfhBonusMaxMonthlyDays} hari) telah tercapai.`,
-          code: "MONTHLY_BONUS_CAP_REACHED"
+      if (historyClaim) {
+        const records = await readHistory(client, student.id, body.overtimeFrom, todayIso, true);
+        const history = computeHistory({
+          studentId: student.id, userId: student.user_id, from: body.overtimeFrom, today: todayIso, settings, records,
+          used: approved, pending: totalDays - approved
         });
+        if (!matchesPreview(history, body.previewToken) || todayIso !== getJakartaDateIso()) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            code: "STALE_OVERTIME_PREVIEW",
+            message: "Pratinjau kedaluwarsa atau saldo berubah. Silakan hitung ulang akumulasi lembur."
+          });
+        }
+        allocations = history.allocations;
+        requestedDays = history.preview.requestedDays;
+        evaluation = {
+          claimType: "overtime_history", attendanceDate: null, targetMonth, totalWorkHours: 0,
+          overtimeHours: requestedDays * history.preview.minutesPerDay / 60
+        };
+      } else {
+        const attendance = await client.query(
+          `SELECT id, student_id, TO_CHAR(attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
+                  status, check_in_at, check_out_at, auto_checkout, checkout_source,
+                  ${allocationStatus} AS allocated_status
+           FROM attendance_records WHERE id = $1 AND student_id = $2 FOR UPDATE`,
+          [attendanceRecordId, student.id]
+        );
+        const record = attendance.rows[0];
+        if (!record) {
+          await client.query("ROLLBACK");
+          return res.status(404).json({ message: "Sesi absensi tidak ditemukan." });
+        }
+        evaluation = evaluateSessionEligibility({ record, settings, todayIso });
+        if (!evaluation.eligible) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({ message: evaluation.ineligibleReason, code: evaluation.ineligibleCode });
+        }
+        const existing = await client.query(
+          `SELECT id, status FROM wfh_quota_requests WHERE student_id = $1 AND attendance_record_id = $2
+           AND status IN ('Menunggu', 'Disetujui') LIMIT 1`, [student.id, attendanceRecordId]
+        );
+        if (record.allocated_status || existing.rowCount) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            message: "Sesi absensi ini sudah memiliki pengajuan aktif atau disetujui.",
+            code: "DUPLICATE_SESSION_CLAIM"
+          });
+        }
+        if (totalDays >= rules.wfhBonusMaxMonthlyDays) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({
+            message: `Batas maksimal pengajuan tambahan WFH bulan ini (${rules.wfhBonusMaxMonthlyDays} hari) telah tercapai.`,
+            code: "MONTHLY_BONUS_CAP_REACHED"
+          });
+        }
       }
 
+      evidencePath = validatedEvidence.evidenceUrl;
+      await writeEvidenceFile(validatedEvidence);
       await client.query(
         `
         INSERT INTO wfh_quota_requests (
@@ -739,11 +796,11 @@ router.post(
           evidence_url,
           evidence_name,
           evidence_mime_type,
-          status
+          status, overtime_from, overtime_through
         )
         VALUES (
-          $1, $2, $3, $4, $5::date, $6, 1, $7, $8,
-          $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'Menunggu'
+          $1, $2, $3, $4, $5::date, $6, $19, $7, $8,
+          $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'Menunggu', $20, $21
         )
         `,
         [
@@ -762,17 +819,21 @@ router.post(
           deliverableOutput,
           blockersNextSteps,
           supportingLink,
-          uploadedEvidence.evidenceUrl,
-          uploadedEvidence.evidenceName,
-          uploadedEvidence.evidenceMimeType
+          validatedEvidence.evidenceUrl,
+          validatedEvidence.evidenceName,
+          validatedEvidence.evidenceMimeType,
+          requestedDays,
+          historyClaim ? body.overtimeFrom : null,
+          historyClaim ? todayIso : null
         ]
       );
 
+      if (allocations) await insertAllocations(client, requestId, allocations);
       createdItem = await fetchMappedRequestById(requestId, client);
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
-      await removeEvidenceFile(uploadedEvidence.evidenceUrl);
+      if (evidencePath) await removeEvidenceFile(evidencePath);
       if (error?.code === "23505") {
         return res.status(409).json({
           message: "Sesi absensi ini sudah memiliki pengajuan aktif atau disetujui.",
@@ -787,7 +848,7 @@ router.post(
     const operatorsResult = await query(
       "SELECT id FROM users WHERE role = 'operator' AND is_active = TRUE"
     );
-    const claimLabel = evaluation.claimType === "holiday" ? "Hadir Hari Libur" : "Lembur Hari Kerja";
+    const claimLabel = historyClaim ? "Akumulasi Lembur" : createdItem.claimType === "holiday" ? "Hadir Hari Libur" : "Lembur Hari Kerja";
     await Promise.all(
       (operatorsResult.rows || []).map((op) =>
         createNotification({
@@ -796,7 +857,7 @@ router.post(
           type: "cuti",
           eventId: "cuti_request",
           title: "Pengajuan Tambahan Kuota WFH Baru",
-          body: `${student.name} (${student.nim}) mengajukan tambahan kuota WFH (+1 hari) jalur ${claimLabel} untuk absensi ${evaluation.attendanceDate}.`
+          body: `${student.name} (${student.nim}) mengajukan tambahan kuota WFH (+${createdItem.requestedDays} hari) jalur ${claimLabel} untuk ${claimPeriod(createdItem)}.`
         }).catch(() => {})
       )
     );
@@ -857,13 +918,16 @@ router.delete(
 
     const deleted = await query(
       `
+      WITH owner AS (
+        SELECT id FROM students WHERE id = $2 AND user_id = $3 FOR UPDATE
+      )
       DELETE FROM wfh_quota_requests
       WHERE id = $1
-        AND student_id = $2
+        AND student_id = (SELECT id FROM owner)
         AND status = 'Menunggu'
       RETURNING id
       `,
-      [req.params.id, student.id]
+      [req.params.id, student.id, req.authUser.id]
     );
 
     if (deleted.rowCount === 0) {
@@ -910,8 +974,6 @@ router.patch(
 
     const reviewNote = reviewNoteRaw || null;
     const reviewerId = req.authUser?.id || null;
-    const settings = await getSettingsAsync();
-    const rules = getWfhBonusRules(settings);
 
     const client = await pool.connect();
     let requestRow = null;
@@ -978,6 +1040,7 @@ router.patch(
       }
 
       if (status === "Disetujui") {
+        const rules = getWfhBonusRules(await getSettingsAsync(client));
         const approvedResult = await client.query(
           `
           SELECT COALESCE(SUM(requested_days), 0)::int AS approved_days
@@ -1014,6 +1077,7 @@ router.patch(
         [req.params.id, status, reviewerId, reviewNote]
       );
 
+      updatedItem = await fetchMappedRequestById(req.params.id, client);
       await client.query(
         `
         INSERT INTO audit_logs (id, user_id, user_role, action, target, ip, detail)
@@ -1033,6 +1097,9 @@ router.patch(
             target_month: requestRow.target_month,
             claim_type: requestRow.claim_type,
             requested_days: Number(requestRow.requested_days || 1),
+            overtime_from: updatedItem.overtimeFrom,
+            overtime_through: updatedItem.overtimeThrough,
+            overtime_sessions: updatedItem.overtimeSessions,
             previous_status: "Menunggu",
             status,
             review_note: reviewNote
@@ -1040,7 +1107,6 @@ router.patch(
         ]
       );
 
-      updatedItem = await fetchMappedRequestById(req.params.id, client);
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
@@ -1056,8 +1122,8 @@ router.patch(
           : "Pengajuan Tambahan Kuota WFH Ditolak";
       const notifBody =
         status === "Disetujui"
-          ? `Pengajuan tambahan kuota WFH (+${Number(requestRow.requested_days || 1)} hari) untuk absensi ${requestRow.attendance_date_text} telah disetujui dan berlaku pada bulan ${requestRow.target_month}.`
-          : `Pengajuan tambahan kuota WFH untuk absensi ${requestRow.attendance_date_text} ditolak. Catatan: ${reviewNote}.`;
+          ? `Pengajuan tambahan kuota WFH (+${Number(requestRow.requested_days || 1)} hari) untuk ${claimPeriod(updatedItem)} telah disetujui dan berlaku pada bulan ${requestRow.target_month}.`
+          : `Pengajuan tambahan kuota WFH untuk ${claimPeriod(updatedItem)} ditolak. Catatan: ${reviewNote}.`;
 
       await createNotification({
         recipientUserId: requestRow.student_user_id,

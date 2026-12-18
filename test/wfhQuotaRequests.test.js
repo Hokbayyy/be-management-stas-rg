@@ -23,6 +23,7 @@ function invokeHandler(handler, req) {
   return new Promise((resolve, reject) => {
     const res = {
       statusCode: 200,
+      setHeader() {},
       body: null,
       status(code) {
         this.statusCode = code;

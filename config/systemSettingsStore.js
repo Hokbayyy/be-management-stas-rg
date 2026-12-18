@@ -259,7 +259,14 @@ function getSettings() {
   return settings;
 }
 
-async function getSettingsAsync() {
+async function getSettingsAsync(executor = null) {
+  if (executor) {
+    // Quota checks need the current rules, held through commit when inside a transaction.
+    const { rows } = await executor.query(
+      "SELECT setting_value FROM app_settings WHERE setting_key = 'system' FOR SHARE"
+    );
+    return mergeSettings(DEFAULT_SETTINGS, rows[0]?.setting_value || {});
+  }
   return loadSettings();
 }
 

@@ -19,6 +19,10 @@ const DEFAULT_WFH_BONUS_RULES = {
   wfhBonusClaimWindowDays: 3
 };
 
+const historySchema = require("node:fs").readFileSync(
+  require.resolve("../db/migrations/049_wfh_overtime_history.sql"), "utf8"
+);
+
 let ensureTablePromise = null;
 
 async function ensureWfhQuotaRequestsTable(clientOrPool = null) {
@@ -31,9 +35,9 @@ async function ensureWfhQuotaRequestsTable(clientOrPool = null) {
       CREATE TABLE IF NOT EXISTS wfh_quota_requests (
         id TEXT PRIMARY KEY,
         student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
-        attendance_record_id TEXT NOT NULL REFERENCES attendance_records(id) ON DELETE CASCADE,
-        claim_type TEXT NOT NULL CHECK (claim_type IN ('overtime', 'holiday')),
-        attendance_date DATE NOT NULL,
+        attendance_record_id TEXT REFERENCES attendance_records(id) ON DELETE CASCADE,
+        claim_type TEXT NOT NULL,
+        attendance_date DATE,
         target_month VARCHAR(7) NOT NULL,
         requested_days INTEGER NOT NULL DEFAULT 1 CHECK (requested_days >= 1),
         total_work_hours NUMERIC(5,2) NOT NULL,
@@ -60,7 +64,7 @@ async function ensureWfhQuotaRequestsTable(clientOrPool = null) {
     await run(`
       ALTER TABLE wfh_quota_requests
         ADD COLUMN IF NOT EXISTS attendance_record_id TEXT REFERENCES attendance_records(id) ON DELETE CASCADE,
-        ADD COLUMN IF NOT EXISTS claim_type TEXT CHECK (claim_type IN ('overtime', 'holiday')),
+        ADD COLUMN IF NOT EXISTS claim_type TEXT,
         ADD COLUMN IF NOT EXISTS attendance_date DATE,
         ADD COLUMN IF NOT EXISTS target_month VARCHAR(7),
         ADD COLUMN IF NOT EXISTS requested_days INTEGER NOT NULL DEFAULT 1 CHECK (requested_days >= 1),
@@ -77,6 +81,8 @@ async function ensureWfhQuotaRequestsTable(clientOrPool = null) {
         ADD COLUMN IF NOT EXISTS evidence_name TEXT,
         ADD COLUMN IF NOT EXISTS evidence_mime_type TEXT
     `);
+
+    await run(historySchema);
 
     if (!clientOrPool) {
       for (const legacyCol of ["requested_additional_days", "alasan"]) {
@@ -213,6 +219,10 @@ function isSystemAutoCheckout(record) {
   );
 }
 
+function isWorkStatus(status) {
+  return ["Hadir", "WFH", "Tugas Luar"].includes(status);
+}
+
 function evaluateSessionEligibility({
   record,
   settings,
@@ -261,7 +271,7 @@ function evaluateSessionEligibility({
       "CLAIM_WINDOW_EXPIRED",
       `Batas waktu klaim maksimal ${rules.wfhBonusClaimWindowDays} hari dari tanggal absensi.`
     );
-  } else if (record.status && !["Hadir", "WFH", "Tugas Luar"].includes(record.status)) {
+  } else if (record.status && !isWorkStatus(record.status)) {
     fail("INVALID_ATTENDANCE_STATUS", `Status absensi '${record.status}' tidak memenuhi syarat klaim.`);
   } else if (!record.check_in_at || !record.check_out_at) {
     fail("INCOMPLETE_SESSION", "Sesi absensi harus memiliki check-in dan check-out lengkap.");
@@ -367,5 +377,6 @@ module.exports = {
   getApprovedWfhBonusMap,
   getWfhBonusRules,
   isSystemAutoCheckout,
+  isWorkStatus,
   roundHours
 };
