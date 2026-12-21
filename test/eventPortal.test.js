@@ -36,7 +36,7 @@ function createInMemoryEventPortalDb() {
   const mockQuery = async (sql, params = []) => {
     const text = String(sql).trim();
 
-    if (/^(BEGIN|COMMIT|ROLLBACK|ALTER|CREATE|DO\s+\$\$)/i.test(text)) {
+    if (/^(--[^\n]*\n\s*)*(BEGIN|COMMIT|ROLLBACK|ALTER|CREATE|DO\s+\$\$)/i.test(text)) {
       return { rows: [], rowCount: 0 };
     }
 

@@ -382,7 +382,7 @@ router.get(
     const rules = getWfhBonusRules(settings);
     const todayIso = getJakartaDateIso();
     const from = req.query.overtimeFrom;
-    if (from !== undefined && (role !== "mahasiswa" || Object.keys(req.query).some(key => key !== "overtimeFrom") ||
+    if (from !== undefined && (role !== "mahasiswa" || Object.keys(req.query).some(key => key !== "overtimeFrom" && key !== "_") ||
         !validStart(from, todayIso))) {
       return res.status(400).json({ message: "Gunakan hanya overtimeFrom (YYYY-MM-DD) sampai hari ini untuk akun mahasiswa sendiri." });
     }
@@ -601,7 +601,7 @@ router.post(
     const historyClaim = body.claimType === "overtime_history";
     if (historyClaim) {
       if (Object.keys(body).some(key => !HISTORY_FIELDS.has(key) ||
-          (body[key] != null && typeof body[key] !== "string")) || Object.keys(req.query || {}).length ||
+          (body[key] != null && typeof body[key] !== "string")) || Object.keys(req.query || {}).some(key => key !== "_") ||
           !validStart(body.overtimeFrom, getJakartaDateIso()) || !body.previewToken) {
         return res.status(400).json({ message: "Gunakan tanggal mulai yang valid dan token pratinjau tanpa data sesi tambahan." });
       }
