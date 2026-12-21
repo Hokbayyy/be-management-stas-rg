@@ -18,6 +18,8 @@ const {
   enforcePostDeadlineSurveyLocks,
 } = require("../../utils/surveyService");
 
+const { studentFeedback, moderatorFeedback, moderateFeedback } = require("../../utils/surveyFeedback");
+
 const router = express.Router();
 
 function getRequester(req) {
@@ -75,6 +77,12 @@ router.get(
   })
 );
 
+router.get("/feedback", asyncHandler(async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!requireStudent(req, res)) return;
+  res.json(await studentFeedback(req.authUser.id, req.query.scope));
+}));
+
 /**
  * GET /api/v1/surveys/:id/form
  * Get questions for student filling
@@ -102,7 +110,7 @@ router.post(
     const { id } = req.params;
     requireSafeId(id, "ID Survey");
     const { userId } = getRequester(req);
-    const { answers } = req.body;
+    const { answers } = req.body || {};
 
     const result = await submitSurveyAnswers(id, userId, answers);
     res.status(201).json(result);
@@ -140,6 +148,22 @@ router.post(
     res.status(201).json(created);
   })
 );
+
+router.get("/:id/feedback", asyncHandler(async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!requireOperator(req, res)) return;
+  requireSafeId(req.params.id, "ID Survey");
+  res.json(await moderatorFeedback(req.params.id));
+}));
+
+router.patch("/:id/feedback/:feedbackId", asyncHandler(async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!requireOperator(req, res)) return;
+  const { id, feedbackId } = req.params;
+  requireSafeId(id, "ID Survey");
+  requireSafeId(feedbackId, "ID Feedback");
+  res.json(await moderateFeedback(id, feedbackId, req.body, req.authUser.id));
+}));
 
 /**
  * GET /api/v1/surveys/:id

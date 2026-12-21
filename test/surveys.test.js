@@ -411,8 +411,8 @@ test("3. Student Submission: validates required questions and blocks duplicate s
   const survey = await createSurvey(
     {
       title: "Survey Kenyamanan Lab",
-      startDate: "2026-11-01",
-      endDate: "2026-11-30",
+      startDate: "2020-01-01",
+      endDate: "2099-12-31",
       questions: [
         {
           questionType: "LINEAR_SCALE",
@@ -487,8 +487,8 @@ test("4. Analytics & KPIs: computes LSI, Facility Score, Ecosystem Score, and ma
   const survey = await createSurvey(
     {
       title: "Survey Kepuasan Lab",
-      startDate: "2026-11-01",
-      endDate: "2026-11-30",
+      startDate: "2020-01-01",
+      endDate: "2099-12-31",
       isAnonymous: true,
       questions: [
         {
@@ -572,8 +572,8 @@ test("5. CSV Export: masks student identities into 'ID Responden (Anonim)' when 
   const survey = await createSurvey(
     {
       title: "Survey Lab Anonim",
-      startDate: "2026-11-01",
-      endDate: "2026-11-30",
+      startDate: "2020-01-01",
+      endDate: "2099-12-31",
       isAnonymous: true,
       questions: [
         { questionType: "SHORT_TEXT", title: "Divisi Anda" },

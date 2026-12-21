@@ -1,11 +1,65 @@
 const crypto = require("crypto");
 const { pool } = require("../db/pool");
-const { resolveStudentRecord } = require("./studentResolver");
 const {
   createStudentAccessLocks,
-  deactivateAllAccessLocksForStudent,
   ACCESS_LOCK_REASON_SURVEY_UNFULFILLED,
 } = require("./studentAccessLocks");
+
+const { getJakartaDateIso } = require("./attendanceHistory");
+const feedbackSchema = require("node:fs").readFileSync(
+  require.resolve("../db/migrations/050_survey_feedback.sql"), "utf8"
+);
+const questionTypes = new Set([
+  "SHORT_TEXT", "PARAGRAPH", "MULTIPLE_CHOICE", "CHECKBOX", "LINEAR_SCALE", "DROPDOWN", "FEEDBACK"
+]);
+
+function surveyError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+function validateQuestions(questions) {
+  if (!Array.isArray(questions) || questions.some(q => !q || typeof q !== "object" ||
+      Array.isArray(q) || (q.questionType !== undefined && !questionTypes.has(q.questionType)))) {
+    throw surveyError(400, "Tipe pertanyaan survei tidak valid.");
+  }
+}
+
+function audienceFor(tipe) {
+  if (tipe === "Riset") return "RISET_ONLY";
+  if (tipe === "Magang") return "MAGANG_ONLY";
+  return "ALL";
+}
+
+async function findSurveyStudent(userId, executor, lock = false) {
+  const { rows: [student] } = await executor.query(`
+    SELECT s.id, s.user_id, s.status, s.tipe, u.is_active
+    FROM students s JOIN users u ON u.id = s.user_id
+    WHERE s.user_id = $1 ${lock ? "FOR NO KEY UPDATE OF s FOR SHARE OF u" : ""}`, [userId]);
+  return student?.user_id === userId ? student : null;
+}
+
+async function requireSurveyStudent(userId, executor, lock = false) {
+  const student = await findSurveyStudent(userId, executor, lock);
+  if (!student) throw surveyError(404, "Profil mahasiswa tidak ditemukan.");
+  if (student.status !== "Aktif" || student.is_active === false) {
+    throw surveyError(403, "Akses khusus mahasiswa aktif.");
+  }
+  return student;
+}
+
+// pg maps DATE to midnight in the process time zone. Preserve its calendar day.
+function calendarDate(value) {
+  return value instanceof Date ? value.toLocaleDateString("en-CA") : value;
+}
+
+function checkSurveyAccess(survey, student) {
+  const today = getJakartaDateIso();
+  if (survey.status !== "OPEN" || !["ALL", audienceFor(student.tipe)].includes(survey.targetAudience) ||
+      today < calendarDate(survey.startDate) ||
+      (today > calendarDate(survey.endDate) && survey.postDeadlinePolicy !== "BLOCK_ACCESS")) {
+    throw surveyError(403, "Survei tidak tersedia untuk pengisian.");
+  }
+}
 
 let surveyTablesEnsured = false;
 
@@ -78,6 +132,7 @@ async function ensureSurveyTables(executor = pool) {
     CREATE INDEX IF NOT EXISTS idx_lab_survey_answers_question ON lab_survey_answers(question_id);
   `);
 
+  await executor.query(feedbackSchema);
   surveyTablesEnsured = true;
 }
 
@@ -144,11 +199,11 @@ async function listSurveys(filters = {}, executor = pool) {
 /**
  * Get survey details including questions
  */
-async function getSurveyById(surveyId, executor = pool) {
+async function getSurveyById(surveyId, executor = pool, lock = "") {
   await ensureSurveyTables(executor);
 
   const { rows: surveyRows } = await executor.query(
-    `SELECT * FROM lab_surveys WHERE id = $1`,
+    `SELECT * FROM lab_surveys WHERE id = $1 ${lock === "edit" ? "FOR UPDATE" : lock === "submit" ? "FOR SHARE" : ""}`,
     [surveyId]
   );
 
@@ -218,6 +273,7 @@ async function createSurvey(payload, actorId, executor = pool) {
     questions = [],
   } = payload;
 
+  validateQuestions(questions);
   if (!title || !title.trim()) {
     const err = new Error("Judul survey wajib diisi.");
     err.status = 400;
@@ -298,13 +354,6 @@ async function createSurvey(payload, actorId, executor = pool) {
 async function updateSurvey(surveyId, payload, actorId, executor = pool) {
   await ensureSurveyTables(executor);
 
-  const existing = await getSurveyById(surveyId, executor);
-  if (existing.status === "CLOSED" && payload.status === undefined) {
-    const err = new Error("Survey yang telah DITUTUP (CLOSED) tidak dapat diedit kembali.");
-    err.status = 409;
-    throw err;
-  }
-
   const {
     title,
     description,
@@ -323,16 +372,24 @@ async function updateSurvey(surveyId, payload, actorId, executor = pool) {
   try {
     if (isTransactionOwner) await client.query("BEGIN");
 
+    const existing = await getSurveyById(surveyId, client, "edit");
+    if (existing.status === "CLOSED" && payload.status === undefined) {
+      throw surveyError(409, "Survey yang telah DITUTUP (CLOSED) tidak dapat diedit kembali.");
+    }
+    if (questions !== undefined) validateQuestions(questions);
+    if (existing.respondentCount && existing.isAnonymous && isAnonymous !== undefined && !isAnonymous) {
+      throw surveyError(409, "Anonimitas survei dengan responden tidak dapat dicabut.");
+    }
     await client.query(
       `UPDATE lab_surveys SET
         title = COALESCE($2, title),
-        description = CASE WHEN $3 IS NOT NULL THEN $3 ELSE description END,
+        description = CASE WHEN $3::text IS NOT NULL THEN $3 ELSE description END,
         start_date = COALESCE($4, start_date),
         end_date = COALESCE($5, end_date),
         enforcement_type = COALESCE($6, enforcement_type),
         post_deadline_policy = COALESCE($7, post_deadline_policy),
         target_audience = COALESCE($8, target_audience),
-        is_anonymous = CASE WHEN $9 IS NOT NULL THEN $9 ELSE is_anonymous END,
+        is_anonymous = CASE WHEN $9::boolean IS NOT NULL THEN $9 ELSE is_anonymous END,
         updated_at = NOW()
       WHERE id = $1`,
       [
@@ -354,6 +411,10 @@ async function updateSurvey(surveyId, payload, actorId, executor = pool) {
         // Only update question titles and descriptions if already has submissions to protect response integrity
         for (const q of questions) {
           if (q.id) {
+            const original = existing.questions.find(item => item.id === q.id);
+            if (!original || (q.questionType && q.questionType !== original.questionType)) {
+              throw surveyError(409, "Pertanyaan yang sudah memiliki respon tidak dapat diganti.");
+            }
             await client.query(
               `UPDATE lab_survey_questions SET
                 title = COALESCE($2, title),
@@ -457,8 +518,8 @@ async function deleteSurvey(surveyId, executor = pool) {
 async function getActiveStudentSurvey(userId, executor = pool) {
   await ensureSurveyTables(executor);
 
-  const student = await resolveStudentRecord(userId, executor);
-  if (!student) {
+  const student = await findSurveyStudent(userId, executor);
+  if (!student || student.status !== "Aktif" || student.is_active === false) {
     return { activeSurvey: null, hasSubmitted: false };
   }
 
@@ -470,6 +531,7 @@ async function getActiveStudentSurvey(userId, executor = pool) {
     FROM lab_surveys s
     LEFT JOIN lab_survey_submissions sub ON sub.survey_id = s.id AND sub.student_id = $1
     WHERE s.status = 'OPEN'
+      AND s.start_date <= $3::date AND (s.end_date >= $3::date OR s.post_deadline_policy = 'BLOCK_ACCESS')
       AND (
         s.target_audience = 'ALL'
         OR (s.target_audience = 'RISET_ONLY' AND $2 = 'Riset')
@@ -479,14 +541,14 @@ async function getActiveStudentSurvey(userId, executor = pool) {
     LIMIT 1
   `;
 
-  const { rows } = await executor.query(sql, [student.id, student.tipe || "Riset"]);
+  const { rows } = await executor.query(sql, [student.id, student.tipe, getJakartaDateIso()]);
   if (rows.length === 0) {
     return { activeSurvey: null, hasSubmitted: false };
   }
 
   const s = rows[0];
-  const today = new Date().toISOString().slice(0, 10);
-  const isPastDeadline = Boolean(s.end_date && s.end_date < today);
+  const today = getJakartaDateIso();
+  const isPastDeadline = Boolean(s.end_date && calendarDate(s.end_date) < today);
 
   return {
     activeSurvey: {
@@ -513,19 +575,9 @@ async function getActiveStudentSurvey(userId, executor = pool) {
 async function getSurveyFormForStudent(surveyId, userId, executor = pool) {
   await ensureSurveyTables(executor);
 
-  const student = await resolveStudentRecord(userId, executor);
-  if (!student) {
-    const err = new Error("Profil mahasiswa tidak ditemukan.");
-    err.status = 404;
-    throw err;
-  }
-
+  const student = await requireSurveyStudent(userId, executor);
   const survey = await getSurveyById(surveyId, executor);
-  if (survey.status !== "OPEN") {
-    const err = new Error("Survey ini sedang tidak dibuka untuk pengisian.");
-    err.status = 403;
-    throw err;
-  }
+  checkSurveyAccess(survey, student);
 
   // Check if student has already submitted
   const { rows: subRows } = await executor.query(
@@ -540,63 +592,38 @@ async function getSurveyFormForStudent(surveyId, userId, executor = pool) {
   };
 }
 
+function validateAnswers(questions, answers) {
+  if (!Array.isArray(answers)) throw surveyError(400, "answers harus berupa array.");
+  const byId = new Map(questions.map(q => [q.id, q]));
+  const result = new Map();
+  for (const answer of answers) {
+    const q = byId.get(answer?.questionId);
+    if (!q || result.has(q.id)) throw surveyError(400, "ID pertanyaan tidak sesuai atau berulang.");
+    if (q.questionType === "FEEDBACK") {
+      const { answerText = "", answerOptions = [], allowName = false } = answer;
+      if (typeof answerText !== "string" || answerText.length > 5000 || answerText.includes("\0") ||
+          !Array.isArray(answerOptions) || answerOptions.length || typeof allowName !== "boolean" ||
+          Object.keys(answer).some(key => !["questionId", "answerText", "answerOptions", "allowName"].includes(key))) {
+        throw surveyError(400, "Keluhan harus berupa teks maksimal 5000 karakter tanpa opsi, dengan izin nama boolean.");
+      }
+    }
+    result.set(q.id, answer);
+  }
+  for (const q of questions) {
+    const a = result.get(q.id);
+    if (q.isRequired && !String(a?.answerText ?? "").trim() &&
+        !(Array.isArray(a?.answerOptions) && a.answerOptions.length)) {
+      throw surveyError(400, `Pertanyaan wajib "${q.title}" belum diisi.`);
+    }
+  }
+  return result;
+}
+
 /**
  * Submit survey answers for a student
  */
 async function submitSurveyAnswers(surveyId, userId, answers, executor = pool) {
   await ensureSurveyTables(executor);
-
-  const student = await resolveStudentRecord(userId, executor);
-  if (!student) {
-    const err = new Error("Profil mahasiswa tidak ditemukan.");
-    err.status = 404;
-    throw err;
-  }
-
-  const survey = await getSurveyById(surveyId, executor);
-  if (survey.status !== "OPEN") {
-    const err = new Error("Survey tidak sedang dibuka untuk pengisian.");
-    err.status = 403;
-    throw err;
-  }
-
-  // Check duplicate submission
-  const { rows: dupRows } = await executor.query(
-    `SELECT id FROM lab_survey_submissions WHERE survey_id = $1 AND student_id = $2`,
-    [surveyId, student.id]
-  );
-  if (dupRows.length > 0) {
-    const err = new Error("Anda telah mengisi survey ini. Pengisian hanya dapat dilakukan satu kali.");
-    err.status = 409;
-    throw err;
-  }
-
-  // Validate required questions
-  const answerMap = new Map();
-  if (Array.isArray(answers)) {
-    for (const a of answers) {
-      if (a && a.questionId) {
-        answerMap.set(a.questionId, a);
-      }
-    }
-  }
-
-  for (const q of survey.questions) {
-    if (q.isRequired) {
-      const a = answerMap.get(q.id);
-      const val = a?.answerText;
-      const opts = a?.answerOptions;
-
-      const hasVal = val !== undefined && val !== null && String(val).trim().length > 0;
-      const hasOpts = Array.isArray(opts) && opts.length > 0;
-
-      if (!hasVal && !hasOpts) {
-        const err = new Error(`Pertanyaan wajib "${q.title}" belum diisi.`);
-        err.status = 400;
-        throw err;
-      }
-    }
-  }
 
   const client = executor.connect ? await executor.connect() : executor;
   const isTransactionOwner = Boolean(executor.connect);
@@ -604,6 +631,18 @@ async function submitSurveyAnswers(surveyId, userId, answers, executor = pool) {
 
   try {
     if (isTransactionOwner) await client.query("BEGIN");
+
+    const student = await requireSurveyStudent(userId, client, true);
+    const survey = await getSurveyById(surveyId, client, "submit");
+    checkSurveyAccess(survey, student);
+    const duplicate = await client.query(
+      "SELECT id FROM lab_survey_submissions WHERE survey_id = $1 AND student_id = $2",
+      [surveyId, student.id]
+    );
+    if (duplicate.rows.length) {
+      throw surveyError(409, "Anda telah mengisi survey ini. Pengisian hanya dapat dilakukan satu kali.");
+    }
+    const answerMap = validateAnswers(survey.questions, answers);
 
     await client.query(
       `INSERT INTO lab_survey_submissions (id, survey_id, student_id, user_id, submitted_at, created_at)
@@ -633,16 +672,29 @@ async function submitSurveyAnswers(surveyId, userId, answers, executor = pool) {
            VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
           [ansId, submissionId, q.id, answerText, JSON.stringify(answerOptions), answerNumber]
         );
+        if (q.questionType === "FEEDBACK") {
+          await client.query(
+            "INSERT INTO lab_survey_feedback (id, answer_id, allow_name) VALUES ($1, $2, $3)",
+            [crypto.randomUUID(), ansId, !survey.isAnonymous && a.allowName === true]
+          );
+        }
       }
     }
 
     // Auto-release any SURVEY_UNFULFILLED access lock for this student
     await client.query(
       `UPDATE student_access_locks
-       SET is_active = FALSE, unlocked_at = NOW(), unlock_reason = 'SURVEY_SUBMITTED'
-       WHERE student_id = $1 AND reason = $2 AND is_active = TRUE`,
-      [student.id, ACCESS_LOCK_REASON_SURVEY_UNFULFILLED]
-    ).catch(() => {});
+       SET active = FALSE, locked = FALSE, status = 'UNLOCKED', unlocked_at = NOW(), updated_at = NOW()
+       WHERE student_id = $1 AND reason = $2 AND active = TRUE
+         AND NOT EXISTS (
+           SELECT 1 FROM lab_surveys s
+           WHERE s.status = 'OPEN' AND s.post_deadline_policy = 'BLOCK_ACCESS'
+             AND s.end_date < $3::date AND s.target_audience IN ('ALL', $4)
+             AND NOT EXISTS (SELECT 1 FROM lab_survey_submissions sub
+                             WHERE sub.survey_id = s.id AND sub.student_id = $1)
+         )`,
+      [student.id, ACCESS_LOCK_REASON_SURVEY_UNFULFILLED, getJakartaDateIso(), audienceFor(student.tipe)]
+    );
 
     if (isTransactionOwner) await client.query("COMMIT");
 
@@ -653,6 +705,7 @@ async function submitSurveyAnswers(surveyId, userId, answers, executor = pool) {
     };
   } catch (err) {
     if (isTransactionOwner) await client.query("ROLLBACK").catch(() => {});
+    if (err.constraint === "uq_lab_survey_student") throw surveyError(409, "Anda telah mengisi survey ini.");
     throw err;
   } finally {
     if (isTransactionOwner) client.release();
@@ -708,7 +761,16 @@ async function getSurveyStatistics(surveyId, executor = pool) {
   for (let i = 0; i < survey.questions.length; i++) {
     const q = survey.questions[i];
 
-    if (q.questionType === "LINEAR_SCALE") {
+    if (q.questionType === "FEEDBACK") {
+      const { rows } = await executor.query(
+        `SELECT COUNT(*)::int AS total FROM lab_survey_answers a
+         JOIN lab_survey_submissions sub ON sub.id = a.submission_id
+         WHERE sub.survey_id = $1 AND a.question_id = $2`, [surveyId, q.id]);
+      questionAnalytics.push({
+        id: q.id, title: q.title, category: q.category, questionType: q.questionType,
+        totalResponses: rows[0].total
+      });
+    } else if (q.questionType === "LINEAR_SCALE") {
       const { rows: distRows } = await executor.query(
         `SELECT a.answer_number, COUNT(a.id) AS count
          FROM lab_survey_answers a
@@ -752,7 +814,9 @@ async function getSurveyStatistics(surveyId, executor = pool) {
         `SELECT a.answer_text, COUNT(a.id) AS count
          FROM lab_survey_answers a
          JOIN lab_survey_submissions sub ON sub.id = a.submission_id
-         WHERE sub.survey_id = $1 AND a.question_id = $2 AND a.answer_text IS NOT NULL
+         WHERE sub.survey_id = $1 AND a.question_id = $2
+           AND NOT EXISTS (SELECT 1 FROM lab_survey_feedback f WHERE f.answer_id = a.id)
+           AND a.answer_text IS NOT NULL
          GROUP BY a.answer_text
          ORDER BY count DESC`,
         [surveyId, q.id]
@@ -832,7 +896,9 @@ async function getSurveyStatistics(surveyId, executor = pool) {
          JOIN lab_survey_submissions sub ON sub.id = a.submission_id
          JOIN students st ON st.id = sub.student_id
          JOIN users u ON u.id = sub.user_id
-         WHERE sub.survey_id = $1 AND a.question_id = $2 AND a.answer_text IS NOT NULL AND a.answer_text != ''
+         WHERE sub.survey_id = $1 AND a.question_id = $2
+           AND NOT EXISTS (SELECT 1 FROM lab_survey_feedback f WHERE f.answer_id = a.id)
+           AND a.answer_text IS NOT NULL AND a.answer_text != ''
          ORDER BY a.created_at DESC`,
         [surveyId, q.id]
       );
@@ -956,7 +1022,8 @@ async function exportSurveyResponsesCsv(surveyId, executor = pool) {
        a.answer_number
      FROM lab_survey_answers a
      JOIN lab_survey_submissions sub ON sub.id = a.submission_id
-     WHERE sub.survey_id = $1`,
+     JOIN lab_survey_questions q ON q.id = a.question_id AND q.survey_id = sub.survey_id
+     WHERE sub.survey_id = $1 AND q.question_type <> 'FEEDBACK'`,
     [surveyId]
   );
 
@@ -1023,7 +1090,7 @@ async function enforcePostDeadlineSurveyLocks(executor = pool) {
   await ensureSurveyTables(executor);
 
   // Find OPEN surveys that have passed deadline with BLOCK_ACCESS policy
-  const today = new Date().toISOString().slice(0, 10);
+  const today = getJakartaDateIso();
   const { rows: expiredSurveys } = await executor.query(
     `SELECT * FROM lab_surveys
      WHERE status = 'OPEN' AND end_date < $1 AND post_deadline_policy = 'BLOCK_ACCESS'`,
@@ -1050,17 +1117,12 @@ async function enforcePostDeadlineSurveyLocks(executor = pool) {
     );
 
     if (unsubmitted.length > 0) {
-      await createStudentAccessLocks(
-        unsubmitted.map((st) => ({
-          studentId: st.id,
-          reason: ACCESS_LOCK_REASON_SURVEY_UNFULFILLED,
-          date: today,
-          message: `Akses akun dibatasi karena belum mengisi Survey Evaluasi Lab: "${s.title}" yang telah melewati batas deadline (${s.end_date}). Silakan selesaikan pengisian survey untuk membuka kembali akses sistem.`,
-        })),
-        { executor }
-      ).catch(() => {});
-
-      totalLocked += unsubmitted.length;
+      const locks = await createStudentAccessLocks({
+        studentIds: unsubmitted.map(st => st.id),
+        reason: ACCESS_LOCK_REASON_SURVEY_UNFULFILLED,
+        date: today
+      });
+      totalLocked += locks.length;
     }
   }
 
@@ -1069,6 +1131,9 @@ async function enforcePostDeadlineSurveyLocks(executor = pool) {
 
 module.exports = {
   ensureSurveyTables,
+  surveyError,
+  audienceFor,
+  requireSurveyStudent,
   listSurveys,
   getSurveyById,
   createSurvey,
