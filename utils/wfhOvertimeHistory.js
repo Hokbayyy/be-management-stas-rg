@@ -4,7 +4,13 @@ const { findNonWorkingDayForDate, getHolidayRules } = require("./holidays");
 const { isSystemAutoCheckout, isWorkStatus, getWfhBonusRules } = require("./wfhQuotaBonus");
 
 const signingKey = jwtSecret || crypto.randomBytes(32);
-const TOKEN_TTL_MS = 5 * 60 * 1000;
+const TOKEN_TTL_MS = 15 * 60 * 1000;
+
+function normalizeTimestamp(value) {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : String(value);
+}
 
 function validStart(value, today) {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
@@ -41,14 +47,25 @@ function computeHistory({ studentId, userId, from, today, settings, records, use
   const minutesPerDay = Math.max(1, Math.ceil(rules.wfhBonusMinOvertimeHours * 60));
   const available = Math.max(0, rules.wfhBonusMaxMonthlyDays - used - pending);
   const sessions = [];
+  const contributingRecords = [];
   let totalMinutes = 0;
   for (const row of records) {
     const attendanceDate = row.attendance_date_text;
     if (!isWorkStatus(row.status) || isSystemAutoCheckout(row) || !row.check_in_at || !row.check_out_at ||
         findNonWorkingDayForDate(settings, attendanceDate)) continue;
-    const minutes = Math.floor((Number(row.seconds) - rules.regularWorkHours * 3600) / 60) - row.reserved;
+    const reserved = Number(row.reserved || 0);
+    const seconds = Number(row.seconds);
+    const minutes = Math.floor((seconds - rules.regularWorkHours * 3600) / 60) - reserved;
     if (!(minutes > 0)) continue;
     sessions.push({ attendanceDate, minutes, id: row.id, checkIn: row.check_in_at });
+    contributingRecords.push({
+      id: row.id,
+      attendanceDate,
+      checkIn: normalizeTimestamp(row.check_in_at),
+      checkOut: normalizeTimestamp(row.check_out_at),
+      seconds,
+      reserved
+    });
     totalMinutes += minutes;
   }
   const requestedDays = rules.wfhBonusEnabled ? Math.min(Math.floor(totalMinutes / minutesPerDay), available) : 0;
@@ -66,7 +83,20 @@ function computeHistory({ studentId, userId, from, today, settings, records, use
     sessions: sessions.map(({ attendanceDate, minutes }) => ({ attendanceDate, minutes }))
   };
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify({
-    studentId, userId, preview, rules, holidays: getHolidayRules(settings), used, pending, records, allocations
+    studentId,
+    userId,
+    preview,
+    rules,
+    holidays: getHolidayRules(settings),
+    used,
+    pending,
+    contributingRecords,
+    allocations: allocations.map(({ id, attendanceDate, checkIn, minutes }) => ({
+      id,
+      attendanceDate,
+      checkIn: normalizeTimestamp(checkIn),
+      minutes
+    }))
   })).digest("hex");
   return { preview, allocations, fingerprint };
 }
@@ -83,10 +113,28 @@ function issuePreview(history, now = Date.now()) {
   return { ...history.preview, previewToken };
 }
 
+function verifyPreview(history, token, now = Date.now()) {
+  if (!history.preview.requestedDays) {
+    return { ok: false, reason: "NO_ELIGIBLE_DAYS" };
+  }
+  const normalizedToken = typeof token === "string" ? token.trim() : "";
+  if (!/^\d{13}\.[a-f0-9]{64}$/.test(normalizedToken)) {
+    return { ok: false, reason: "MALFORMED_TOKEN" };
+  }
+  const [expires, mac] = normalizedToken.split(".");
+  const expiresAt = Number(expires);
+  if (!(expiresAt > now)) {
+    return { ok: false, reason: "EXPIRED_TOKEN", expiresAt, now };
+  }
+  const expected = sign(history.fingerprint, expires);
+  if (!crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(expected))) {
+    return { ok: false, reason: "FINGERPRINT_MISMATCH", expiresAt, now };
+  }
+  return { ok: true, reason: null, expiresAt, now };
+}
+
 function matchesPreview(history, token, now = Date.now()) {
-  if (!history.preview.requestedDays || typeof token !== "string" || !/^\d{13}\.[a-f0-9]{64}$/.test(token)) return false;
-  const [expires, mac] = token.split(".");
-  return Number(expires) > now && crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(sign(history.fingerprint, expires)));
+  return verifyPreview(history, token, now).ok;
 }
 
 async function insertAllocations(client, requestId, allocations) {
@@ -97,4 +145,13 @@ async function insertAllocations(client, requestId, allocations) {
   `, [requestId, JSON.stringify(allocations)]);
 }
 
-module.exports = { validStart, readHistory, computeHistory, issuePreview, matchesPreview, insertAllocations };
+module.exports = {
+  TOKEN_TTL_MS,
+  validStart,
+  readHistory,
+  computeHistory,
+  issuePreview,
+  verifyPreview,
+  matchesPreview,
+  insertAllocations
+};

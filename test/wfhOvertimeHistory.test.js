@@ -1,6 +1,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { validStart, computeHistory, issuePreview, matchesPreview } = require("../utils/wfhOvertimeHistory");
+const {
+  TOKEN_TTL_MS,
+  validStart,
+  computeHistory,
+  issuePreview,
+  verifyPreview,
+  matchesPreview
+} = require("../utils/wfhOvertimeHistory");
 const { getJakartaDateIso } = require("../utils/attendanceHistory");
 
 function record(date, minutes, extra = {}) {
@@ -44,13 +51,54 @@ test("preview expires and binds owner, period, rules, reservations, source times
   const { previewToken } = issuePreview(h);
   assert.deepEqual(h.allocations.map(a => a.minutes), [80, 100]);
   assert.ok(matchesPreview(h, previewToken));
-  assert.ok(!matchesPreview(h, previewToken, Date.now() + 301000));
+  assert.deepEqual(verifyPreview(h, previewToken).reason, null);
+  const expired = verifyPreview(h, previewToken, Date.now() + TOKEN_TTL_MS + 1000);
+  assert.equal(expired.ok, false);
+  assert.equal(expired.reason, "EXPIRED_TOKEN");
+  assert.equal(verifyPreview(h, "bad-token").reason, "MALFORMED_TOKEN");
   for (const change of [
     { studentId: "b" }, { from: "2025-10-31" }, { today: "2026-12-19" }, { used: 1 },
     { pending: 1 }, { settings: { attendanceRules: { wfhBonusMinOvertimeHours: 2.5 } } },
     { records: [input.records[0], record("2026-12-17", 120, { reserved: 1 })] },
     { records: [input.records[0], record("2026-12-17", 120.2)] }
-  ]) assert.ok(!matchesPreview(computeHistory({ ...input, ...change }), previewToken));
+  ]) {
+    const res = verifyPreview(computeHistory({ ...input, ...change }), previewToken);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "FINGERPRINT_MISMATCH");
+  }
+});
+
+test("unclosed today session, zero-overtime checkout, auto-checkout, and holidays do not invalidate previewToken", () => {
+  const base = computeHistory(input);
+  const { previewToken } = issuePreview(base);
+
+  // Student checks in today (check_out_at = null)
+  const openToday = record("2026-12-18", 0, { check_out_at: null, seconds: null });
+  const afterCheckIn = computeHistory({ ...input, records: [...input.records, openToday] });
+  assert.equal(matchesPreview(afterCheckIn, previewToken), true);
+
+  // Student checks out today with 0 overtime minutes
+  const zeroOvertimeToday = record("2026-12-18", 0, { check_out_at: "2026-12-18T09:00:00Z", seconds: "28800.000000" });
+  const afterZeroCheckout = computeHistory({ ...input, records: [...input.records, zeroOvertimeToday] });
+  assert.equal(matchesPreview(afterZeroCheckout, previewToken), true);
+
+  // Auto-checkout or Cuti/holiday record added in range
+  const autoCheckedOut = record("2026-12-15", 180, { auto_checkout: true, checkout_source: "SYSTEM_AUTO" });
+  const holidayRow = record("2026-12-16", 200);
+  const cutiRow = record("2026-12-14", 0, { status: "Cuti" });
+  const afterNoise = computeHistory({
+    ...input,
+    records: [cutiRow, autoCheckedOut, holidayRow, ...input.records, zeroOvertimeToday]
+  });
+  assert.equal(matchesPreview(afterNoise, previewToken), true);
+
+  // Token with surrounding whitespace is tolerated, while contributing session change still invalidates
+  assert.equal(matchesPreview(afterNoise, ` ${previewToken} `), true);
+  const changedContributing = computeHistory({
+    ...input,
+    records: [...input.records, record("2026-12-18", 30)]
+  });
+  assert.equal(verifyPreview(changedContributing, previewToken).reason, "FINGERPRINT_MISMATCH");
 });
 
 test("monthly cap, disabled rule and fractional daily threshold", () => {

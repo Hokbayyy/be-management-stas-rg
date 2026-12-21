@@ -104,7 +104,7 @@ test("PostgreSQL WFH history and per-session requests", { skip: !enabled }, asyn
     await sql("UPDATE attendance_records SET check_out_at = check_out_at + interval '1 minute' WHERE id='b'");
     assert.equal((await submit(p)).httpStatus, 409);
     await sql("UPDATE attendance_records SET check_out_at = check_out_at - interval '1 minute' WHERE id='b'");
-    t.mock.timers.tick(301000);
+    t.mock.timers.tick(require("../utils/wfhOvertimeHistory").TOKEN_TTL_MS + 1000);
     assert.equal((await submit(p)).httpStatus, 409);
   });
 

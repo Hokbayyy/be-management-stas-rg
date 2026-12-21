@@ -25,7 +25,7 @@ const {
 } = require("../../utils/wfhQuotaBonus");
 
 const {
-  validStart, readHistory, computeHistory, issuePreview, matchesPreview, insertAllocations
+  validStart, readHistory, computeHistory, issuePreview, verifyPreview, insertAllocations
 } = require("../../utils/wfhOvertimeHistory");
 
 const router = express.Router();
@@ -721,7 +721,22 @@ router.post(
           studentId: student.id, userId: student.user_id, from: body.overtimeFrom, today: todayIso, settings, records,
           used: approved, pending: totalDays - approved
         });
-        if (!matchesPreview(history, body.previewToken) || todayIso !== getJakartaDateIso()) {
+        const verification = verifyPreview(history, body.previewToken);
+        const dayRolledOver = todayIso !== getJakartaDateIso();
+        if (!verification.ok || dayRolledOver) {
+          console.warn("[WFH Overtime History] Stale preview rejected", {
+            reason: dayRolledOver ? "DAY_ROLLOVER" : verification.reason,
+            studentId: student.id,
+            overtimeFrom: body.overtimeFrom,
+            todayIso,
+            targetMonth,
+            used: approved,
+            pending: totalDays - approved,
+            requestedDays: history.preview.requestedDays,
+            totalMinutes: history.preview.totalMinutes,
+            sessionCount: history.preview.sessions.length,
+            expiresAt: verification.expiresAt || null
+          });
           await client.query("ROLLBACK");
           return res.status(409).json({
             code: "STALE_OVERTIME_PREVIEW",
