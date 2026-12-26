@@ -1,6 +1,14 @@
 const { Pool } = require("pg");
 const env = require("../config/env");
 
+const useDbSsl = String(process.env.DB_SSL || "").trim().toLowerCase() === "true";
+const sslConfig = useDbSsl
+  ? {
+      rejectUnauthorized:
+        String(process.env.DB_SSL_REJECT_UNAUTHORIZED || "true").trim().toLowerCase() !== "false"
+    }
+  : undefined;
+
 const poolConfig = {
   ...(env.databaseUrl
     ? { connectionString: env.databaseUrl }
@@ -11,6 +19,7 @@ const poolConfig = {
         user: env.dbUser,
         password: env.dbPassword
       }),
+  ...(sslConfig ? { ssl: sslConfig } : {}),
   max: 20,
   connectionTimeoutMillis: 10000,
   idleTimeoutMillis: 30000

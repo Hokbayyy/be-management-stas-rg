@@ -16,7 +16,8 @@ function normalizeCell(value) {
 }
 
 function csvEscape(value) {
-  const str = normalizeCell(value);
+  const raw = normalizeCell(value);
+  const str = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
   return str.includes(",") || str.includes('"') || str.includes("\n") || str.includes("\r")
     ? `"${str.replace(/"/g, '""')}"`
     : str;

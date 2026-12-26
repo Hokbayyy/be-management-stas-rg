@@ -19,6 +19,8 @@ var { hasControlChars } = require("./utils/securityValidation");
 var { revokeJwtSession, verifyJwtSession, extendJwtSessionIfNeeded, JWT_SESSION_TTL_MS } = require("./utils/jwtSessionStore");
 var { getAuthCookieOptions } = require("./utils/authCookieOptions");
 var { ensureDatabaseAutoMigrated } = require("./db/autoMigrate");
+var { createPrivateUploadsRouter } = require("./utils/privateUploadGuard");
+var { consumeSseTicket, resolveSseScopeFromPath } = require("./utils/sseTicketStore");
 
 var envValidationResult = validateEnv();
 var INACTIVE_ACCOUNT_MESSAGE = "Akun Anda tidak aktif. Silakan hubungi administrator.";
@@ -30,6 +32,7 @@ if (!envValidationResult.isValid) {
 }
 
 var app = express();
+app.disable("x-powered-by");
 
 // Percayai proxy pertama (Nginx) agar req.ip = IP asli client, bukan 127.0.0.1
 app.set("trust proxy", 1);
@@ -37,7 +40,35 @@ app.set("trust proxy", 1);
 app.set("views", path.join(__dirname, "views"));
 app.set("view engine", "pug");
 
-app.use(logger("dev"));
+// ======================================================
+// SECURITY HEADERS (Dipasang paling awal agar mencakup static files & error)
+// ======================================================
+app.use(function (req, res, next) {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(self)");
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';"
+  );
+
+  if (env.nodeEnv === "production") {
+    res.setHeader(
+      "Strict-Transport-Security",
+      "max-age=31536000; includeSubDomains"
+    );
+  }
+
+  next();
+});
+
+logger.token("sanitized-url", function (req) {
+  var rawUrl = String(req.originalUrl || req.url || "");
+  return rawUrl.replace(/([?&](?:access_token|sse_ticket|token|password|secret)=)[^&]*/gi, "$1[REDACTED]");
+});
+app.use(logger(":method :sanitized-url :status :response-time ms - :res[content-length]"));
 
 // ======================================================
 // CORS
@@ -65,42 +96,70 @@ var configuredAllowedOrigins = String(env.corsOrigin || "")
 
 var allowedOrigins = Array.from(new Set(deployedAllowedOrigins.concat(configuredAllowedOrigins)));
 
-var corsOptions = {
-  origin: function (origin, callback) {
-    // Di production: wajib ada Origin dan harus ada di whitelist
-    if (!origin) {
-      if (env.nodeEnv === "production") {
-        return callback(new Error("CORS: Origin header wajib ada."));
-      }
-      return callback(null, true);
+function isNoOriginAllowedPath(reqPath) {
+  var p = String(reqPath || "").replace(/\/+$/, "") || "/";
+  return (
+    p === "/" ||
+    p === "/api/health" ||
+    p.startsWith("/api/health/") ||
+    p === "/api/v1/health" ||
+    p.startsWith("/api/v1/health/") ||
+    p === "/api/integrations/github/webhook" ||
+    p === "/api/v1/integrations/github/webhook" ||
+    p.startsWith("/uploads/")
+  );
+}
+
+var corsOptionsDelegate = function (req, callback) {
+  var origin = req.header("Origin");
+  var baseOptions = {
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: [
+      "Accept",
+      "Content-Type",
+      "Authorization"
+    ],
+    exposedHeaders: ["Content-Disposition"],
+    optionsSuccessStatus: 204
+  };
+
+  if (!origin) {
+    if (env.nodeEnv === "production" && !isNoOriginAllowedPath(req.path)) {
+      var noOriginErr = new Error("CORS: Origin header wajib ada.");
+      noOriginErr.status = 403;
+      return callback(noOriginErr);
     }
-    if (env.nodeEnv !== "production" && isLocalOrigin(origin)) {
-      return callback(null, true);
-    }
-    if (allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-    return callback(new Error("CORS blocked for origin: " + origin));
-  },
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: [
-    "Accept",
-    "Content-Type",
-    "Authorization",
-    "X-User-Id",
-    "X-User-Role"
-  ],
-  exposedHeaders: ["Content-Disposition"],
-  optionsSuccessStatus: 204
+    return callback(null, { ...baseOptions, origin: true });
+  }
+
+  if (env.nodeEnv !== "production" && isLocalOrigin(origin)) {
+    return callback(null, { ...baseOptions, origin: true });
+  }
+
+  if (allowedOrigins.includes(origin)) {
+    return callback(null, { ...baseOptions, origin: true });
+  }
+
+  var blockedErr = new Error("CORS blocked for origin: " + origin);
+  blockedErr.status = 403;
+  return callback(blockedErr);
 };
 
-app.use(cors(corsOptions));
-app.options(/.*/, cors(corsOptions));
+app.use(cors(corsOptionsDelegate));
+app.options(/.*/, cors(corsOptionsDelegate));
 
 // ======================================================
 // RATE LIMITING
 // ======================================================
+var loginIpRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, status: "error", message: "Terlalu banyak percobaan login dari IP ini. Coba lagi dalam 15 menit." }
+});
+
 var loginRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 20,
@@ -108,7 +167,7 @@ var loginRateLimiter = rateLimit({
   legacyHeaders: false,
   message: { success: false, status: "error", message: "Terlalu banyak percobaan login. Coba lagi dalam 15 menit." },
   keyGenerator: function (req) {
-    return rateLimit.ipKeyGenerator(req.ip) + ":" + String(req.body && (req.body.login || req.body.identifier || req.body.email) || "").slice(0, 80);
+    return rateLimit.ipKeyGenerator(req.ip) + ":" + String(req.body && (req.body.login || req.body.identifier || req.body.email) || "").trim().toLowerCase().slice(0, 80);
   }
 });
 
@@ -123,17 +182,32 @@ var registerRateLimiter = rateLimit({
 app.use(express.json({
   limit: "15mb",
   verify: function (req, res, buffer) {
-    if (req.path === "/api/v1/integrations/github/webhook") {
+    var normalizedPath = String(req.path || "").replace(/\/+$/, "");
+    if (
+      normalizedPath === "/api/v1/integrations/github/webhook" ||
+      normalizedPath === "/api/integrations/github/webhook"
+    ) {
       req.rawBody = Buffer.from(buffer);
     }
   }
 }));
 app.use(express.urlencoded({ extended: false, limit: "15mb" }));
 app.use(cookieParser());
-app.use(express.static(path.join(__dirname, "public")));
+var publicStaticMiddleware = express.static(path.join(__dirname, "public"), {
+  setHeaders: function (res) {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+  }
+});
+app.use(function (req, res, next) {
+  // Jangan pernah sajikan /uploads/* langsung dari express.static sebelum autentikasi JWT & otorisasi.
+  if (req.path === "/uploads" || req.path.startsWith("/uploads/")) {
+    return next();
+  }
+  return publicStaticMiddleware(req, res, next);
+});
 
-app.use("/api/auth/login", loginRateLimiter);
-app.use("/api/v1/auth/login", loginRateLimiter);
+app.use("/api/auth/login", loginIpRateLimiter, loginRateLimiter);
+app.use("/api/v1/auth/login", loginIpRateLimiter, loginRateLimiter);
 app.use("/api/auth/register", registerRateLimiter);
 app.use("/api/v1/auth/register", registerRateLimiter);
 
@@ -175,15 +249,12 @@ app.use(async function (req, res, next) {
 
   if (token) {
     try {
-      var decoded = jwt.verify(token, env.jwtSecret);
-      var isPermanentCookieToken = Boolean(decoded.permanent || decoded.pwa);
-      var sessionIsActive = isPermanentCookieToken
-        ? true
-        : await verifyJwtSession({
-            id: decoded.jti,
-            userId: decoded.id,
-            token: token
-          });
+      var decoded = jwt.verify(token, env.jwtSecret, { algorithms: ["HS256"] });
+      var sessionIsActive = await verifyJwtSession({
+        id: decoded.jti,
+        userId: decoded.id,
+        token: token
+      });
 
       if (!sessionIsActive) {
         clearAuthCookieResponse(res);
@@ -199,13 +270,11 @@ app.use(async function (req, res, next) {
         );
 
         if (activeUserResult.rowCount === 0 || activeUserResult.rows[0].is_active === false) {
-          if (!isPermanentCookieToken) {
-            await revokeJwtSession({
-              id: decoded.jti,
-              userId: decoded.id,
-              token: token
-            });
-          }
+          await revokeJwtSession({
+            id: decoded.jti,
+            userId: decoded.id,
+            token: token
+          });
           clearAuthCookieResponse(res);
 
           return res.status(403).json({
@@ -238,26 +307,71 @@ app.use(async function (req, res, next) {
     }
   }
 
-  // Fallback to Authorization header (for API/mobile clients and SSE EventSource streams)
-  var authHeader = req.headers["authorization"];
-  var isSseTokenRoute = /(\/chat\/mqtt-stream|\/notifications\/stream)$/i.test(req.path || "");
-  if (!authHeader && req.method === "GET" && req.query && req.query.access_token && isSseTokenRoute) {
-    authHeader = "Bearer " + String(req.query.access_token);
+  // Fallback 1: Tiket SSE sekali pakai berumur 30 detik (tidak pernah menerima JWT penuh di URL query string)
+  var sseScope = req.method === "GET" ? resolveSseScopeFromPath(req.path) : null;
+  if (sseScope && req.query && req.query.sse_ticket) {
+    var ticketEntry = consumeSseTicket(String(req.query.sse_ticket), sseScope);
+    if (!ticketEntry) {
+      return res.status(401).json({
+        message: "Tiket stream SSE tidak valid atau sudah kedaluwarsa."
+      });
+    }
+
+    if (ticketEntry.sessionId) {
+      var sseSessionCheck = await query(
+        `
+        SELECT 1
+        FROM jwt_sessions
+        WHERE id = $1
+          AND user_id = $2
+          AND revoked_at IS NULL
+          AND expires_at > NOW()
+        LIMIT 1
+        `,
+        [ticketEntry.sessionId, ticketEntry.userId]
+      );
+      if (sseSessionCheck.rowCount === 0) {
+        return res.status(401).json({
+          message: "Sesi tidak valid atau sudah berakhir."
+        });
+      }
+    }
+
+    var activeSseUserResult = await query(
+      "SELECT id, role, name, is_active FROM users WHERE id = $1 LIMIT 1",
+      [ticketEntry.userId]
+    );
+    if (activeSseUserResult.rowCount === 0 || activeSseUserResult.rows[0].is_active === false) {
+      return res.status(403).json({
+        status: "error",
+        message: INACTIVE_ACCOUNT_MESSAGE
+      });
+    }
+
+    var activeSseUser = activeSseUserResult.rows[0];
+    req.authUser = {
+      id: activeSseUser.id,
+      role: activeSseUser.role,
+      name: activeSseUser.name || ticketEntry.name
+    };
+    req.authSessionId = ticketEntry.sessionId || null;
+
+    return next();
   }
+
+  // Fallback 2: Authorization Bearer header (untuk klien API/mobile; tidak menerima ?access_token= di URL)
+  var authHeader = req.headers["authorization"];
 
   if (authHeader && authHeader.startsWith("Bearer ")) {
     var headerToken = authHeader.slice(7);
 
     try {
-      var decodedHeader = jwt.verify(headerToken, env.jwtSecret);
-      var isPermanentHeaderToken = Boolean(decodedHeader.permanent || decodedHeader.pwa);
-      var headerSessionIsActive = isPermanentHeaderToken
-        ? true
-        : await verifyJwtSession({
-            id: decodedHeader.jti,
-            userId: decodedHeader.id,
-            token: headerToken
-          });
+      var decodedHeader = jwt.verify(headerToken, env.jwtSecret, { algorithms: ["HS256"] });
+      var headerSessionIsActive = await verifyJwtSession({
+        id: decodedHeader.jti,
+        userId: decodedHeader.id,
+        token: headerToken
+      });
 
       if (!headerSessionIsActive) {
         return res.status(401).json({
@@ -271,6 +385,11 @@ app.use(async function (req, res, next) {
       );
 
       if (activeHeaderUserResult.rowCount === 0 || activeHeaderUserResult.rows[0].is_active === false) {
+        await revokeJwtSession({
+          id: decodedHeader.jti,
+          userId: decodedHeader.id,
+          token: headerToken
+        });
         return res.status(403).json({
           status: "error",
           message: INACTIVE_ACCOUNT_MESSAGE
@@ -302,31 +421,6 @@ app.use(async function (req, res, next) {
   // karena bisa dimanipulasi (privilege escalation).
   // Lanjutkan tanpa req.authUser — route guard akan menolak request
   // ke endpoint yang butuh autentikasi (403 dari requireRoleStrict).
-  next();
-});
-
-// ======================================================
-// SECURITY HEADERS
-// ======================================================
-app.use(function (req, res, next) {
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("X-Frame-Options", "DENY");
-  res.setHeader("X-XSS-Protection", "1; mode=block");
-
-  res.setHeader(
-    "Content-Security-Policy",
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self'; frame-ancestors 'none';"
-  );
-
-  if (env.nodeEnv === "production") {
-    res.setHeader(
-      "Strict-Transport-Security",
-      "max-age=31536000; includeSubDomains"
-    );
-  }
-
-  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-
   next();
 });
 
@@ -368,9 +462,7 @@ app.use(async function (req, res, next) {
 // ======================================================
 app.use("/", indexRouter);
 app.use("/users", usersRouter);
-// Apply login rate limiter to the login endpoints handled inside `apiRouter`
-app.use("/api/auth/login", loginRateLimiter);
-app.use("/api/v1/auth/login", loginRateLimiter);
+app.use("/uploads", createPrivateUploadsRouter());
 app.use("/api", apiRouter);
 app.use("/api/v1", apiRouter);
 app.use("/api/v1/integrations", githubIntegrationRouter);

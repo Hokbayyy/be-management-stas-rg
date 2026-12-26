@@ -41,8 +41,9 @@ out/
 public/uploads/
 uploads/
 
-# Document Center runtime storage
+# Document Center & private uploads runtime storage
 /storage/document-center/
+/storage/uploads/
 
 # Database
 *.db

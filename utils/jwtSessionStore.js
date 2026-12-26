@@ -245,6 +245,25 @@ async function revokeJwtSession({ id, userId = null, token = null }) {
   return result.rowCount > 0;
 }
 
+async function revokeAllUserJwtSessions(userId, { exceptSessionId = null } = {}) {
+  if (!userId) return 0;
+
+  await ensureJwtSessionsTable();
+
+  const result = await query(
+    `
+    UPDATE jwt_sessions
+    SET revoked_at = COALESCE(revoked_at, NOW())
+    WHERE user_id = $1
+      AND ($2::text IS NULL OR id <> $2)
+      AND revoked_at IS NULL
+    `,
+    [userId, exceptSessionId || null]
+  );
+
+  return result.rowCount;
+}
+
 module.exports = {
   JWT_SESSION_TTL_HOURS,
   JWT_SESSION_TTL_MS,
@@ -257,6 +276,7 @@ module.exports = {
   extendJwtSessionIfNeeded,
   generateSessionId,
   getJwtSessionExpiresAt,
+  revokeAllUserJwtSessions,
   revokeJwtSession,
   upgradeSessionToPermanent,
   verifyJwtSession

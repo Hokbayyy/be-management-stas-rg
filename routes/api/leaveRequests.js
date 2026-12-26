@@ -20,10 +20,8 @@ const {
 
 const router = express.Router();
 
-const LEAVE_REQUEST_UPLOAD_DIR = path.join(
-  __dirname,
-  "../../public/uploads/leave-requests"
-);
+const { getPrivateUploadDir, removeUploadFileFromAllRoots } = require("../../utils/privateUploadGuard");
+const LEAVE_REQUEST_UPLOAD_DIR = getPrivateUploadDir("leave-requests");
 
 const MAX_LEAVE_ATTACHMENT_SIZE = 10 * 1024 * 1024;
 
@@ -167,9 +165,12 @@ async function saveLeaveAttachment(fileDataUrl, originalFileName) {
     throw error;
   }
 
+  const { assertValidUploadedBuffer, capFilenameBase } = require("../../utils/uploadSecurity");
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file lampiran tidak sesuai dengan tipe yang diunggah.");
+
   await fs.mkdir(LEAVE_REQUEST_UPLOAD_DIR, { recursive: true });
 
-  const baseName = sanitizeFilenameBase(originalFileName);
+  const baseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${baseName}${extension}`;
 
   await fs.writeFile(path.join(LEAVE_REQUEST_UPLOAD_DIR, fileName), buffer);
@@ -192,17 +193,7 @@ function resolveLeaveAttachmentPath(fileUrl) {
 }
 
 async function removeLeaveAttachment(fileUrl) {
-  const targetPath = resolveLeaveAttachmentPath(fileUrl);
-
-  if (!targetPath) return;
-
-  try {
-    await fs.unlink(targetPath);
-  } catch (error) {
-    if (error?.code !== "ENOENT") {
-      throw error;
-    }
-  }
+  await removeUploadFileFromAllRoots("leave-requests", fileUrl);
 }
 
 function mapLeaveRequestRow(row, req = null) {
@@ -442,6 +433,12 @@ router.post(
       return res.status(404).json({ message: "Mahasiswa tidak ditemukan." });
     }
 
+    // Mahasiswa hanya boleh membuat pengajuan untuk dirinya sendiri.
+    const ownStudentId = await resolveStudentId(String(req.authUser?.id || ""));
+    if (!ownStudentId || ownStudentId !== resolvedStudentId) {
+      return res.status(403).json({ message: "Anda hanya dapat membuat pengajuan untuk akun sendiri." });
+    }
+
     const startDate = parseDateOnly(periodeStart);
     const endDate = parseDateOnly(periodeEnd);
 
@@ -517,7 +514,9 @@ router.post(
       ? (String(kategoriKegiatan || kategori_kegiatan || "").trim() || "Tugas Luar Kampus")
       : null;
 
-    const countsAgainstQuota = jenisPengajuan === "cuti" && countsAgainstLeaveQuota !== false;
+    // Ditentukan sepenuhnya oleh server; flag countsAgainstLeaveQuota dari client diabaikan.
+    void countsAgainstLeaveQuota;
+    const countsAgainstQuota = jenisPengajuan === "cuti";
     const countsAgainstWfh = jenisPengajuan === "wfh";
 
     const settings = await getSettingsAsync();
@@ -795,7 +794,9 @@ router.patch(
     }
 
     const requestRow = existingRequest.rows[0];
-    const effectiveReviewerId = reviewedBy || req.authUser?.id || null;
+    // Reviewer selalu berasal dari sesi terverifikasi (tidak boleh dipalsukan dari req.body).
+    void reviewedBy;
+    const effectiveReviewerId = req.authUser?.id || null;
 
     if (
       status === "Disetujui" &&

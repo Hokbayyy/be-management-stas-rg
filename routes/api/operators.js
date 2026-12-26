@@ -6,6 +6,7 @@ const { query } = require("../../db/pool");
 const { extractRole } = require("../../utils/roleGuard");
 const { requireSafeId } = require("../../utils/securityValidation");
 const { resolvePhotoUrl } = require("../../utils/photoUrl");
+const { revokeAllUserJwtSessions } = require("../../utils/jwtSessionStore");
 
 const router = express.Router();
 let ensureOperatorColumnsPromise = null;
@@ -217,6 +218,10 @@ router.put(
 
       if (result.rowCount === 0) {
         return res.status(404).json({ message: "Operator tidak ditemukan." });
+      }
+
+      if (passwordHash || normalizedStatus === "Nonaktif") {
+        await revokeAllUserJwtSessions(operatorId).catch(() => null);
       }
 
       return res.json(mapOperator(result.rows[0], req));

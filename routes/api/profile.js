@@ -1,9 +1,12 @@
 const express = require("express");
 const asyncHandler = require("../../utils/asyncHandler");
-const { query } = require("../../db/pool");
+const { pool, query } = require("../../db/pool");
 const bcrypt = require("bcrypt");
 const { z } = require("zod");
 const { requireSafeId } = require("../../utils/securityValidation");
+const { revokeAllUserJwtSessions } = require("../../utils/jwtSessionStore");
+const { assertValidUploadedBuffer, capFilenameBase } = require("../../utils/uploadSecurity");
+const { getPrivateUploadDir, removeUploadFileFromAllRoots } = require("../../utils/privateUploadGuard");
 const { getJakartaMonthBounds } = require("../../utils/jakartaWeek");
 const fs = require("fs/promises");
 const path = require("path");
@@ -134,7 +137,7 @@ async function fetchPortalProfile(userId, req = null) {
   };
 }
 
-const PROFILE_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/profile");
+const PROFILE_UPLOAD_DIR = getPrivateUploadDir("profile");
 const MAX_PROFILE_PHOTO_SIZE = 2 * 1024 * 1024;
 
 const ALLOWED_PROFILE_PHOTO_TYPES = {
@@ -349,17 +352,9 @@ function resolveProfilePhotoPath(photoUrl) {
 }
 
 async function removeProfilePhoto(photoUrl) {
-  const targetPath = resolveProfilePhotoPath(photoUrl);
-
-  if (!targetPath) return;
-
-  try {
-    await fs.unlink(targetPath);
-  } catch (error) {
-    if (error?.code !== "ENOENT") {
-      throw error;
-    }
-  }
+  const canonicalPath = extractCanonicalProfileUploadPath(photoUrl);
+  if (!canonicalPath) return;
+  await removeUploadFileFromAllRoots("profile", canonicalPath);
 }
 
 async function saveProfilePhoto({ photoDataUrl, fileName }) {
@@ -401,9 +396,11 @@ async function saveProfilePhoto({ photoDataUrl, fileName }) {
     throw error;
   }
 
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file foto tidak sesuai dengan format JPG, PNG, atau GIF.");
+
   await fs.mkdir(PROFILE_UPLOAD_DIR, { recursive: true });
 
-  const safeBaseName = sanitizeFilenameBase(fileName);
+  const safeBaseName = capFilenameBase(sanitizeFilenameBase(fileName), 60);
   const finalFileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeBaseName}${extension}`;
   const finalPath = path.join(PROFILE_UPLOAD_DIR, finalFileName);
 
@@ -545,6 +542,8 @@ router.patch(
       `,
       [req.authUser.id, nextHash]
     );
+
+    await revokeAllUserJwtSessions(req.authUser.id, { exceptSessionId: req.authSessionId || null });
 
     return res.json({ success: true });
   })
@@ -783,9 +782,29 @@ router.post(
     }
 
     if (student.status !== "Alumni") {
-      await query("BEGIN");
+      // Wajib sudah mendapat persetujuan kelulusan dari operator sebelum bisa mengubah status menjadi Alumni.
+      const approvalRes = await query(
+        `
+        SELECT id, graduation_allowed_at
+        FROM graduation_submissions
+        WHERE student_id = $1
+          AND COALESCE(is_archived, FALSE) = FALSE
+          AND graduation_allowed_at IS NOT NULL
+        ORDER BY updated_at DESC
+        LIMIT 1
+        `,
+        [student.id]
+      );
+      if (approvalRes.rowCount === 0) {
+        return res.status(403).json({
+          message: "Status Alumni hanya dapat diselesaikan setelah berkas kelulusan disetujui oleh operator."
+        });
+      }
+
+      const client = await pool.connect();
       try {
-        await query(
+        await client.query("BEGIN");
+        await client.query(
           `
           UPDATE students
           SET status = 'Alumni',
@@ -795,9 +814,9 @@ router.post(
           [student.id]
         );
 
-        await cleanupAlumniPicketData(student.id, query);
+        await cleanupAlumniPicketData(student.id, client.query.bind(client));
 
-        await query(
+        await client.query(
           `
           UPDATE research_memberships
           SET status = 'Nonaktif',
@@ -808,7 +827,7 @@ router.post(
           [userId]
         );
 
-        await query(
+        await client.query(
           `
           INSERT INTO audit_logs (id, user_id, user_role, action, target, detail)
           VALUES ($1, $2, 'Mahasiswa', 'Update', 'student_finish_stas', $3)
@@ -825,10 +844,12 @@ router.post(
           ]
         );
 
-        await query("COMMIT");
+        await client.query("COMMIT");
       } catch (error) {
-        await query("ROLLBACK");
+        await client.query("ROLLBACK").catch(() => {});
         throw error;
+      } finally {
+        client.release();
       }
     }
 
@@ -886,7 +907,13 @@ router.patch(
     const normalizedFakultas = hasFakultas ? normalizeOptionalText(fakultas) : null;
     const normalizedPembimbing = hasPembimbing ? normalizeOptionalText(pembimbing) : null;
     const normalizedBio = hasBio ? normalizeOptionalText(bio) : null;
-    const nextPhotoUrl = normalizeStoredProfilePhotoUrl(photoUrl ?? photoUrlSnake ?? null);
+    const rawPhotoUrlInput = photoUrl ?? photoUrlSnake ?? null;
+    const requestedClearPhoto =
+      hasPhotoUrl && (rawPhotoUrlInput === null || String(rawPhotoUrlInput).trim() === "");
+    // Jangan izinkan menimpa photo_url ke path/URL sembarang lewat PATCH profil (mencegah hapus file user lain).
+    // Unggah foto baru harus lewat POST /api/profile/photo; PATCH hanya boleh menghapus (null/kosong).
+    const shouldUpdatePhotoUrl = requestedClearPhoto;
+    const nextPhotoUrl = null;
 
     const existingUser = await query(
       `
@@ -928,7 +955,7 @@ router.patch(
         normalizedEmail,
         hasProdi,
         normalizedProdi,
-        hasPhotoUrl,
+        shouldUpdatePhotoUrl,
         nextPhotoUrl
       ]
     );
@@ -963,7 +990,7 @@ router.patch(
       ]
     );
 
-    if (hasPhotoUrl && !nextPhotoUrl) {
+    if (shouldUpdatePhotoUrl && !nextPhotoUrl) {
       try {
         await removeProfilePhoto(existingUser.rows[0]?.photo_url);
       } catch {
@@ -981,27 +1008,51 @@ router.put(
   "/:userId/password",
   asyncHandler(async (req, res) => {
     const userId = requireSafeId(req.params.userId, "userId");
-    const { newPassword } = req.body || {};
+    const { newPassword, currentPassword, oldPassword } = req.body || {};
 
     const requester = req.authUser;
     if (!requester) {
       return res.status(401).json({ message: "Autentikasi diperlukan." });
     }
 
-    const isOperator = requester.role === "operator";
+    const isOperator = requester.role === "operator" || requester.role === "admin";
     const isSelf = requester.id === userId;
 
     if (!isOperator && !isSelf) {
       return res.status(403).json({ message: "Akses ditolak." });
     }
 
-    if (!newPassword || String(newPassword).length < 6) {
+    if (!newPassword || String(newPassword).length < 8 || String(newPassword).length > 200) {
       return res.status(400).json({
-        message: "Password baru wajib diisi dan minimal 6 karakter."
+        message: "Password baru wajib diisi dan minimal 8 karakter (maksimal 200 karakter)."
       });
     }
 
-    const passwordHash = await bcrypt.hash(newPassword, 10);
+    // Jika mengganti password akun sendiri (atau non-operator), wajib verifikasi password lama.
+    if (isSelf || !isOperator) {
+      const providedCurrentPassword = currentPassword ?? oldPassword;
+      if (!providedCurrentPassword || String(providedCurrentPassword).length === 0) {
+        return res.status(400).json({ message: "Password saat ini wajib diisi." });
+      }
+
+      const existingRes = await query(
+        `SELECT id, password_hash FROM users WHERE id = $1 LIMIT 1`,
+        [userId]
+      );
+      if (existingRes.rowCount === 0) {
+        return res.status(404).json({ message: "Pengguna tidak ditemukan." });
+      }
+
+      const existingHash = existingRes.rows[0].password_hash;
+      const matched = existingHash
+        ? await bcrypt.compare(String(providedCurrentPassword), existingHash)
+        : false;
+      if (!matched) {
+        return res.status(401).json({ message: "Password saat ini tidak sesuai." });
+      }
+    }
+
+    const passwordHash = await bcrypt.hash(String(newPassword), 10);
 
     const result = await query(
       `
@@ -1018,6 +1069,9 @@ router.put(
     if (result.rowCount === 0) {
       return res.status(404).json({ message: "Pengguna tidak ditemukan." });
     }
+
+    // Cabut seluruh sesi JWT aktif pengguna agar perangkat lain otomatis logout.
+    await revokeAllUserJwtSessions(userId);
 
     res.json({
       message: "Password berhasil diperbarui."

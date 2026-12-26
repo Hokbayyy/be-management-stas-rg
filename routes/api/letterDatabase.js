@@ -16,7 +16,8 @@ router.param("id", (req, res, next, value) => {
     next(error);
   }
 });
-const LETTER_DATABASE_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/letter-database");
+const { getPrivateUploadDir } = require("../../utils/privateUploadGuard");
+const LETTER_DATABASE_UPLOAD_DIR = getPrivateUploadDir("letter-database");
 const ALLOWED_FILE_TYPES = {
   "application/pdf": ".pdf",
   "application/msword": ".doc",
@@ -105,8 +106,11 @@ async function saveLetterDatabaseFile(fileDataUrl, originalFileName) {
     throw error;
   }
 
+  const { assertValidUploadedBuffer, capFilenameBase } = require("../../utils/uploadSecurity");
+  assertValidUploadedBuffer(buffer, match[1], "Isi file surat tidak sesuai dengan format PDF, DOC, DOCX, PNG, atau JPG.");
+
   await fs.mkdir(LETTER_DATABASE_UPLOAD_DIR, { recursive: true });
-  const baseName = sanitizeFilenameBase(originalFileName);
+  const baseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${baseName}${extension}`;
   await fs.writeFile(path.join(LETTER_DATABASE_UPLOAD_DIR, fileName), buffer);
   return `/uploads/letter-database/${fileName}`;

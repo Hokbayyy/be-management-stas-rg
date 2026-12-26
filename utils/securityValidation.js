@@ -1,12 +1,17 @@
-function hasControlChars(value) {
+const MAX_CONTROL_CHAR_DEPTH = 24;
+
+function hasControlChars(value, depth = 0) {
+  if (depth > MAX_CONTROL_CHAR_DEPTH) {
+    return true;
+  }
   if (typeof value === "string") {
     return /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(value);
   }
   if (Array.isArray(value)) {
-    return value.some(hasControlChars);
+    return value.some((item) => hasControlChars(item, depth + 1));
   }
   if (value && typeof value === "object") {
-    return Object.values(value).some(hasControlChars);
+    return Object.values(value).some((item) => hasControlChars(item, depth + 1));
   }
   return false;
 }

@@ -20,7 +20,8 @@ router.param("id", (req, res, next, value) => {
     next(error);
   }
 });
-const LETTER_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/letters");
+const { getPrivateUploadDir } = require("../../utils/privateUploadGuard");
+const LETTER_UPLOAD_DIR = getPrivateUploadDir("letters");
 const ALLOWED_LETTER_FILE_TYPES = {
   "application/pdf": ".pdf",
   "application/msword": ".doc",
@@ -323,8 +324,11 @@ async function saveLetterFile(fileDataUrl, originalFileName) {
     throw error;
   }
 
+  const { assertValidUploadedBuffer, capFilenameBase } = require("../../utils/uploadSecurity");
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file surat tidak sesuai dengan format PDF, DOC, DOCX, PNG, atau JPG.");
+
   await fs.mkdir(LETTER_UPLOAD_DIR, { recursive: true });
-  const baseName = sanitizeFilenameBase(originalFileName);
+  const baseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${baseName}${extension}`;
   await fs.writeFile(path.join(LETTER_UPLOAD_DIR, fileName), buffer);
   return `/uploads/letters/${fileName}`;
@@ -357,11 +361,14 @@ router.get(
       }
       resolvedStudentId = student.id;
     } else if (role === "dosen") {
-      resolvedLecturer = await resolveLecturerRequester(lecturerId || requesterId || requesterUserId);
+      // Dosen hanya boleh melihat pengajuan miliknya sendiri — abaikan lecturerId/requesterId dari query.
+      resolvedLecturer = await resolveLecturerRequester(requesterUserId);
       if (!resolvedLecturer) {
         return res.status(404).json({ message: "Dosen tidak ditemukan." });
       }
       resolvedRequesterUserId = resolvedLecturer.user_id;
+    } else if (role !== "operator" && role !== "admin") {
+      return res.status(403).json({ message: "Akses ditolak." });
     } else {
       if (studentId) {
         resolvedStudentId = await resolveStudentId(String(studentId));

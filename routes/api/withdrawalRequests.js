@@ -188,6 +188,12 @@ router.post(
       return res.status(404).json({ message: "Mahasiswa tidak ditemukan." });
     }
 
+    // Mahasiswa hanya boleh mengajukan pengunduran diri untuk dirinya sendiri.
+    const ownStudentId = await resolveStudentId(String(req.authUser?.id || ""));
+    if (!ownStudentId || ownStudentId !== resolvedStudentId) {
+      return res.status(403).json({ message: "Anda hanya dapat mengajukan pengunduran diri untuk akun sendiri." });
+    }
+
     // Ambil data mahasiswa
     const studentRow = await query(
       `SELECT s.id, s.status, s.pembimbing, s.user_id, u.name AS student_name

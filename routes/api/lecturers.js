@@ -5,6 +5,11 @@ const bcrypt = require("bcrypt");
 const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
+const { requireRoleStrict: requireLecturerRole } = require("../../utils/roleGuard");
+const { isSafeId: isSafeLecturerId } = require("../../utils/securityValidation");
+const { revokeAllUserJwtSessions } = require("../../utils/jwtSessionStore");
+// Mutasi data dosen (buat/ubah/reset password/hapus) hanya untuk operator/admin.
+const requireLecturerWriteOperator = requireLecturerRole(["operator", "admin"]);
 let ensureLecturerColumnsPromise = null;
 
 async function ensureLecturerColumns() {
@@ -149,6 +154,7 @@ router.get(
 
 router.post(
   "/",
+  requireLecturerWriteOperator,
   asyncHandler(async (req, res) => {
     await ensureLecturerColumns();
 
@@ -178,6 +184,10 @@ router.post(
 
     if (!id || !nip || !name || !initials || !status || !password) {
       return res.status(400).json({ message: "id, nip, name, initials, status, password wajib diisi." });
+    }
+
+    if (!isSafeLecturerId(id)) {
+      return res.status(400).json({ message: "Format id dosen tidak valid." });
     }
 
     await query("BEGIN");
@@ -236,6 +246,7 @@ router.post(
 
 router.put(
   "/:id",
+  requireLecturerWriteOperator,
   asyncHandler(async (req, res) => {
     await ensureLecturerColumns();
 
@@ -342,6 +353,9 @@ router.put(
       );
 
       await query("COMMIT");
+      if (passwordHash) {
+        await revokeAllUserJwtSessions(userId).catch(() => null);
+      }
       return res.json({ message: "Data dosen berhasil diperbarui." });
     } catch (error) {
       await query("ROLLBACK");
@@ -356,6 +370,7 @@ router.put(
 
 router.delete(
   "/:id",
+  requireLecturerWriteOperator,
   asyncHandler(async (req, res) => {
     await ensureLecturerColumns();
 

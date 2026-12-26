@@ -2,6 +2,7 @@ const fs = require("fs/promises");
 const path = require("path");
 const { PDFDocument, StandardFonts, rgb } = require("pdf-lib");
 const { clampCertNamePosY, sanitizeText } = require("./eventPortalHelpers");
+const { assertSafeOutboundUrl, isPrivateOrLoopbackHostname } = require("./ssrfGuard");
 
 const A4_LANDSCAPE_WIDTH = 841.89;
 const A4_LANDSCAPE_HEIGHT = 595.28;
@@ -89,18 +90,17 @@ async function loadTemplateAsset(certTemplateUrl) {
     }
   }
 
-  // Remote HTTPS/HTTP fetch with SSRF guard
+  // Remote HTTPS/HTTP fetch with DNS-aware SSRF guard and redirect blocking
   let parsedUrl;
   try {
-    parsedUrl = new URL(raw);
+    parsedUrl = await assertSafeOutboundUrl(raw, {
+      allowedProtocols: ["https:", "http:"]
+    });
   } catch {
     return null;
   }
 
-  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-    return null;
-  }
-  if (isPrivateOrLoopbackHost(parsedUrl.hostname)) {
+  if (isPrivateOrLoopbackHostname(parsedUrl.hostname)) {
     return null;
   }
 
@@ -109,6 +109,7 @@ async function loadTemplateAsset(certTemplateUrl) {
     const timer = setTimeout(() => controller.abort(), 5000);
     const response = await fetch(parsedUrl.toString(), {
       method: "GET",
+      redirect: "error",
       signal: controller.signal
     });
     clearTimeout(timer);

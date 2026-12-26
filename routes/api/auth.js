@@ -8,6 +8,7 @@ const { query } = require("../../db/pool");
 const env = require("../../config/env");
 const { getAuthCookieOptions } = require("../../utils/authCookieOptions");
 const { resolvePhotoUrl } = require("../../utils/photoUrl");
+const { issueSseTicket } = require("../../utils/sseTicketStore");
 const {
   createJwtSession,
   generateSessionId,
@@ -32,6 +33,8 @@ const router = express.Router();
 const INACTIVE_ACCOUNT_MESSAGE = "Akun Anda tidak aktif. Silakan hubungi administrator.";
 const REMEMBER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const REMEMBER_SESSION_EXPIRES_IN = "30d";
+// Dummy bcrypt cost-10 hash untuk menyamakan waktu respons ketika akun tidak ditemukan.
+const DUMMY_BCRYPT_HASH = "$2b$10$CwTycUXWue0Thq9StjUM0uJ8w5jG5hM7W5qL9nT8uY6vR4xS2zK1e";
 
 const loginSchema = z.object({
   login: z.preprocess(
@@ -249,30 +252,32 @@ router.post(
       [identifier]
     );
 
-    if (result.rowCount === 0) {
+    const user = result.rowCount > 0 ? result.rows[0] : null;
+    // Verifikasi password terlebih dahulu sebelum mengungkapkan status akun (mencegah enumerasi & timing oracle).
+    const validPassword = user?.password_hash
+      ? await bcrypt.compare(password, user.password_hash)
+      : (await bcrypt.compare(password, DUMMY_BCRYPT_HASH), false);
+
+    if (!user || !validPassword) {
       return sendLoginError(res, 401, "Identifier atau password salah.");
     }
 
-    const user = result.rows[0];
     if (user.role === "mahasiswa" && user.student_status === "Mengundurkan Diri" && user.withdrawal_at) {
       const withdrawalDate = new Date(user.withdrawal_at);
       const now = new Date();
       const daysSinceWithdrawal = Math.floor((now - withdrawalDate) / (1000 * 60 * 60 * 24));
+      const daysRemaining = Math.max(0, 30 - daysSinceWithdrawal);
 
-      if (daysSinceWithdrawal < 30) {
-        return sendLoginError(res, 403, "Akun Anda dalam status Temporary HOLD karena telah mengundurkan diri. Akun akan dihapus setelah 30 hari.", {
-          days_remaining: 30 - daysSinceWithdrawal
-        });
-      }
+      return sendLoginError(
+        res,
+        403,
+        "Akun Anda dalam status Temporary HOLD karena telah mengundurkan diri. Akun akan dihapus setelah 30 hari.",
+        { days_remaining: daysRemaining }
+      );
     }
 
     if (user.is_active === false) {
       return sendLoginError(res, 403, INACTIVE_ACCOUNT_MESSAGE);
-    }
-
-    const validPassword = user.password_hash ? await bcrypt.compare(password, user.password_hash) : false;
-    if (!validPassword) {
-      return sendLoginError(res, 401, "Identifier atau password salah.");
     }
 
     const userAgentStr = String(req.get("user-agent") || "");
@@ -282,57 +287,45 @@ router.post(
       req.query?.permanent === "1" ||
       /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(userAgentStr);
 
-    let token;
+    // Semua sesi (termasuk mobile/PWA) wajib punya jti, expiry, dan record di jwt_sessions agar bisa di-revoke.
+    const sessionTtlMs = isPermanentMobile
+      ? PWA_PERMANENT_TTL_MS
+      : remember === true
+        ? REMEMBER_SESSION_TTL_MS
+        : JWT_SESSION_TTL_MS;
+    const sessionExpiresIn = isPermanentMobile
+      ? PWA_PERMANENT_EXPIRES_IN
+      : remember === true
+        ? REMEMBER_SESSION_EXPIRES_IN
+        : JWT_SESSION_EXPIRES_IN;
+    const sessionId = generateSessionId();
+    const expiresAt = new Date(Date.now() + sessionTtlMs);
+    const tokenPayload = {
+      id: user.id,
+      role: user.role,
+      name: user.name,
+      jti: sessionId,
+      ...(isPermanentMobile ? { pwa: true } : {})
+    };
+    const token = jwt.sign(tokenPayload, env.jwtSecret, {
+      algorithm: "HS256",
+      expiresIn: sessionExpiresIn
+    });
 
-    if (isPermanentMobile) {
-      // Login HP / Aplikasi Terinstall: Tanpa session expiry (Permanent Login)
-      token = jwt.sign(
-        {
-          id: user.id,
-          role: user.role,
-          name: user.name,
-          permanent: true,
-          pwa: true
-        },
-        env.jwtSecret
-      );
+    await createJwtSession({
+      id: sessionId,
+      userId: user.id,
+      token,
+      expiresAt,
+      userAgent: userAgentStr || null,
+      ip: req.ip || null,
+      ttlMs: sessionTtlMs
+    });
 
-      res.cookie("accessToken", token, {
-        ...getAuthCookieOptions(),
-        maxAge: PWA_PERMANENT_TTL_MS
-      });
-    } else {
-      // Login Web (Laptop/Desktop): Menggunakan session 1 jam (atau 30 hari bila remember=true) di jwt_sessions
-      const sessionTtlMs = remember === true ? REMEMBER_SESSION_TTL_MS : JWT_SESSION_TTL_MS;
-      const sessionExpiresIn = remember === true ? REMEMBER_SESSION_EXPIRES_IN : JWT_SESSION_EXPIRES_IN;
-      const sessionId = generateSessionId();
-      const expiresAt = new Date(Date.now() + sessionTtlMs);
-      token = jwt.sign(
-        {
-          id: user.id,
-          role: user.role,
-          name: user.name,
-          jti: sessionId
-        },
-        env.jwtSecret,
-        { expiresIn: sessionExpiresIn }
-      );
-
-      await createJwtSession({
-        id: sessionId,
-        userId: user.id,
-        token,
-        expiresAt,
-        userAgent: userAgentStr || null,
-        ip: req.ip || null,
-        ttlMs: sessionTtlMs
-      });
-
-      res.cookie("accessToken", token, {
-        ...getAuthCookieOptions(),
-        maxAge: sessionTtlMs
-      });
-    }
+    res.cookie("accessToken", token, {
+      ...getAuthCookieOptions(),
+      maxAge: sessionTtlMs
+    });
 
     const portalRole = mapPortalRole(user.role);
     const resolvedPhotoUrl = resolvePhotoUrl(req, user.photo_url);
@@ -397,29 +390,6 @@ router.get(
     }
 
     const user = result.rows[0];
-    const userAgentStr = String(req.get("user-agent") || "");
-    const isPermanentMobile =
-      req.query?.permanent === "1" ||
-      /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(userAgentStr);
-
-    let permanentToken = null;
-    if (isPermanentMobile) {
-      permanentToken = jwt.sign(
-        {
-          id: user.id,
-          role: user.role,
-          name: user.name,
-          permanent: true,
-          pwa: true
-        },
-        env.jwtSecret
-      );
-      res.cookie("accessToken", permanentToken, {
-        ...getAuthCookieOptions(),
-        maxAge: PWA_PERMANENT_TTL_MS
-      });
-    }
-
     const portalRole = mapPortalRole(user.role);
     const resolvedInstitution = user.institution || user.student_fakultas || null;
     const resolvedPhotoUrl = resolvePhotoUrl(req, user.photo_url);
@@ -449,8 +419,31 @@ router.get(
         tipe: user.role === "mahasiswa" ? user.student_tipe : undefined,
         status: user.role === "mahasiswa" ? user.student_status : undefined,
         studentStatus: user.role === "mahasiswa" ? user.student_status : undefined
-      },
-      ...(permanentToken ? { token: permanentToken, permanent: true } : {})
+      }
+    });
+  })
+);
+
+router.post(
+  "/sse-ticket",
+  asyncHandler(async (req, res) => {
+    if (!req.authUser?.id || !req.authUser?.role) {
+      return res.status(401).json({ success: false, message: "Autentikasi diperlukan." });
+    }
+
+    const issued = issueSseTicket({
+      userId: req.authUser.id,
+      role: req.authUser.role,
+      name: req.authUser.name || null,
+      sessionId: req.authSessionId || null,
+      scope: req.body?.scope || "notifications"
+    });
+
+    return res.json({
+      success: true,
+      ticket: issued.ticket,
+      scope: issued.scope,
+      expiresInSeconds: issued.expiresInSeconds
     });
   })
 );

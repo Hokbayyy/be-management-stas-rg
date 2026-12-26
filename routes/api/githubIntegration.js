@@ -8,7 +8,8 @@ function validSignature(req) {
   const secret = String(process.env.GITHUB_WEBHOOK_SECRET || "");
   const supplied = String(req.headers["x-hub-signature-256"] || "");
   if (!secret || !/^sha256=[0-9a-f]{64}$/i.test(supplied)) return false;
-  const expected = crypto.createHmac("sha256", secret).update(req.rawBody || Buffer.alloc(0)).digest("hex");
+  if (!Buffer.isBuffer(req.rawBody) || req.rawBody.length === 0) return false;
+  const expected = crypto.createHmac("sha256", secret).update(req.rawBody).digest("hex");
   return crypto.timingSafeEqual(Buffer.from(supplied.slice(7), "hex"), Buffer.from(expected, "hex"));
 }
 

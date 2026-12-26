@@ -23,7 +23,8 @@ const {
   deactivateAccessLocksForStudentDateReason
 } = require("./studentAccessLocks");
 
-const PICKET_UPLOAD_DIR = path.join(__dirname, "../public/uploads/picket");
+const { getPrivateUploadDir } = require("./privateUploadGuard");
+const PICKET_UPLOAD_DIR = getPrivateUploadDir("picket");
 const DEFAULT_SETTINGS_ID = "default";
 const ALLOWED_PHOTO_TYPES = {
   "image/png": ".png",
@@ -140,8 +141,11 @@ async function savePicketPhoto(photoDataUrl, originalFileName) {
     throw error;
   }
 
+  const { assertValidUploadedBuffer, capFilenameBase } = require("./uploadSecurity");
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file foto piket tidak sesuai dengan format PNG, JPG, atau WEBP.");
+
   await fs.mkdir(PICKET_UPLOAD_DIR, { recursive: true });
-  const baseName = sanitizeFilenameBase(originalFileName);
+  const baseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${baseName}${extension}`;
   await fs.writeFile(path.join(PICKET_UPLOAD_DIR, fileName), buffer);
   return `/uploads/picket/${fileName}`;

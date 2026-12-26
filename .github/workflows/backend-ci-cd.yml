@@ -53,7 +53,7 @@ jobs:
           DATABASE_URL: postgres://test_user:test_password@localhost:5432/stasrg_test
           NODE_ENV: test
         run: |
-          node --test test/studentRoleSyncValidation.test.js test/unifiedRoleManagementV2.test.js
+          node --test test/studentRoleSyncValidation.test.js test/unifiedRoleManagementV2.test.js test/securityHardening.test.js
 
   cd:
     name: Deploy to VPS (CD)

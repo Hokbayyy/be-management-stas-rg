@@ -9,7 +9,8 @@ const crypto = require("crypto");
 
 const router = express.Router();
 
-const ACTIVITIES_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/activities");
+const { getPrivateUploadDir } = require("../../utils/privateUploadGuard");
+const ACTIVITIES_UPLOAD_DIR = getPrivateUploadDir("activities");
 
 const ALLOWED_PHOTO_TYPES = {
   "image/png": ".png",
@@ -75,8 +76,11 @@ async function saveActivityFile(fileDataUrl, originalFileName, allowedTypes, max
     throw error;
   }
 
+  const { assertValidUploadedBuffer, capFilenameBase } = require("../../utils/uploadSecurity");
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file kegiatan tidak sesuai dengan tipe yang diizinkan.");
+
   await fs.mkdir(ACTIVITIES_UPLOAD_DIR, { recursive: true });
-  const cleanBaseName = sanitizeFilenameBase(originalFileName);
+  const cleanBaseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const finalName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${cleanBaseName}${extension}`;
   await fs.writeFile(path.join(ACTIVITIES_UPLOAD_DIR, finalName), buffer);
   return `/uploads/activities/${finalName}`;

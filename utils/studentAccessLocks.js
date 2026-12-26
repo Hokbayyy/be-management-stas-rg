@@ -1105,7 +1105,10 @@ async function studentAccessLockMiddleware(req, res, next) {
 
   const path = String(req.path || "").toLowerCase().replace(/\/+$/, "") || "/";
   const method = String(req.method || "GET").toUpperCase();
+  const isProfileFinishStas =
+    path === "/api/profile/finish-stas" || path === "/api/v1/profile/finish-stas";
   const allowed =
+    !isProfileFinishStas && (
     path === "/api/auth" ||
     path.startsWith("/api/auth/") ||
     path === "/api/v1/auth" ||
@@ -1144,7 +1147,8 @@ async function studentAccessLockMiddleware(req, res, next) {
     (method === "GET" && (path === "/api/picket/today" || path === "/api/v1/picket/today")) ||
     (method === "GET" && (path === "/api/picket/history" || path === "/api/v1/picket/history")) ||
     (method === "POST" && (path === "/api/picket/submissions" || path === "/api/v1/picket/submissions")) ||
-    (method === "GET" && (path === "/api/student-access-locks/me" || path === "/api/v1/student-access-locks/me"));
+    (method === "GET" && (path === "/api/student-access-locks/me" || path === "/api/v1/student-access-locks/me")) ||
+    (method === "GET" && path.startsWith("/uploads/")));
 
   if (allowed) return next();
 

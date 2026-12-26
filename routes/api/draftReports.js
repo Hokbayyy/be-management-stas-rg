@@ -15,7 +15,8 @@ const router = express.Router();
 
 const LEGACY_DRAFT_TYPES = DEFAULT_DRAFT_REPORT_TYPES.map((item) => item.label);
 const DRAFT_STATUSES = ["Menunggu Review", "Dalam Review", "Disetujui"];
-const DRAFT_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/drafts");
+const { getPrivateUploadDir, removeUploadFileFromAllRoots } = require("../../utils/privateUploadGuard");
+const DRAFT_UPLOAD_DIR = getPrivateUploadDir("drafts");
 const MAX_DRAFT_FILE_SIZE = 10 * 1024 * 1024;
 const ALLOWED_DRAFT_FILE_TYPES = {
   "application/pdf": { extension: ".pdf", format: "PDF" },
@@ -74,23 +75,18 @@ function sanitizeFilenameBase(name) {
     .toLowerCase() || "draft-mahasiswa";
 }
 
+const {
+  assertValidUploadedBuffer,
+  capFilenameBase,
+  resolveContainedUploadPath
+} = require("../../utils/uploadSecurity");
+
 function resolveDraftAttachmentPath(fileUrl) {
-  const normalizedUrl = String(fileUrl || "").trim();
-  if (!normalizedUrl.startsWith("/uploads/drafts/")) return null;
-  return path.join(DRAFT_UPLOAD_DIR, normalizedUrl.replace("/uploads/drafts/", ""));
+  return resolveContainedUploadPath(DRAFT_UPLOAD_DIR, "/uploads/drafts/", fileUrl);
 }
 
 async function removeDraftAttachment(fileUrl) {
-  const targetPath = resolveDraftAttachmentPath(fileUrl);
-  if (!targetPath) return;
-
-  try {
-    await fs.unlink(targetPath);
-  } catch (error) {
-    if (error?.code !== "ENOENT") {
-      throw error;
-    }
-  }
+  await removeUploadFileFromAllRoots("drafts", fileUrl);
 }
 
 async function saveDraftAttachment(fileDataUrl, originalFileName) {
@@ -131,8 +127,10 @@ async function saveDraftAttachment(fileDataUrl, originalFileName) {
     throw error;
   }
 
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file draft tidak sesuai dengan format PDF, DOC, atau DOCX.");
+
   await fs.mkdir(DRAFT_UPLOAD_DIR, { recursive: true });
-  const baseName = sanitizeFilenameBase(originalFileName);
+  const baseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${baseName}${allowedType.extension}`;
   await fs.writeFile(path.join(DRAFT_UPLOAD_DIR, fileName), buffer);
 
@@ -401,6 +399,9 @@ router.get(
     const role = extractRole(req);
     const requesterUserId = resolveRequesterUserId(req);
     const { type = "Semua", projectId } = req.query;
+    if (!requesterUserId || !["mahasiswa", "dosen", "operator", "admin"].includes(role)) {
+      return res.status(403).json({ message: "Akses ditolak." });
+    }
     const requestedStudentId = req.query.studentId || (role === "mahasiswa" ? requesterUserId : null);
 
     if (!requestedStudentId) {

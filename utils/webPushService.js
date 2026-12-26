@@ -1,6 +1,26 @@
 const crypto = require("crypto");
 const https = require("https");
 const { query } = require("../db/pool");
+const { assertSafeOutboundUrl } = require("./ssrfGuard");
+
+const ALLOWED_WEB_PUSH_HOST_SUFFIXES = [
+  "fcm.googleapis.com",
+  "android.googleapis.com",
+  "updates.push.services.mozilla.com",
+  "push.services.mozilla.com",
+  "web.push.apple.com",
+  "push.apple.com",
+  "notify.windows.com",
+  "push.services.yandex.net"
+];
+
+async function assertValidPushEndpoint(endpoint) {
+  return assertSafeOutboundUrl(endpoint, {
+    allowedProtocols: ["https:"],
+    allowedHostSuffixes: ALLOWED_WEB_PUSH_HOST_SUFFIXES,
+    allowCustomPort: false
+  });
+}
 
 let pushTablesReady = false;
 let cachedVapidKeys = null;
@@ -212,6 +232,19 @@ async function saveUserPushSubscription({ userId, subscription, previousEndpoint
     throw err;
   }
 
+  // Validasi endpoint Web Push hanya ke penyedia resmi HTTPS & IP publik (cegah SSRF).
+  await assertValidPushEndpoint(endpoint);
+
+  const existingEndpoint = await query(
+    `SELECT user_id FROM user_push_subscriptions WHERE endpoint = $1 LIMIT 1`,
+    [endpoint]
+  );
+  if (existingEndpoint.rowCount > 0 && String(existingEndpoint.rows[0].user_id) !== String(userId)) {
+    const err = new Error("Push subscription endpoint ini sudah terdaftar pada akun lain.");
+    err.statusCode = 409;
+    throw err;
+  }
+
   if (staleEndpoint && staleEndpoint !== endpoint) {
     await query(
       `DELETE FROM user_push_subscriptions WHERE endpoint = $1 AND user_id = $2`,
@@ -226,11 +259,11 @@ async function saveUserPushSubscription({ userId, subscription, previousEndpoint
     VALUES ($1, $2, $3, $4, $5, $6, NOW())
     ON CONFLICT (endpoint)
     DO UPDATE SET
-      user_id = EXCLUDED.user_id,
       p256dh = EXCLUDED.p256dh,
       auth = EXCLUDED.auth,
       user_agent = EXCLUDED.user_agent,
       updated_at = NOW()
+    WHERE user_push_subscriptions.user_id = EXCLUDED.user_id
     `,
     [subId, userId, endpoint, p256dh, auth, userAgent]
   );
@@ -266,6 +299,7 @@ async function sendWebPushToUser(recipientUserId, payloadObj) {
 
     for (const sub of subsRes.rows) {
       try {
+        await assertValidPushEndpoint(sub.endpoint);
         const encryptedBody = encryptWebPushPayloadAes128Gcm(payloadJson, sub.p256dh, sub.auth);
         const authHeader = createVapidAuthHeader(sub.endpoint, vapidKeys);
 

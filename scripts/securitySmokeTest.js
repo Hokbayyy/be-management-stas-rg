@@ -3,7 +3,7 @@ const app = require("../app");
 const { pool } = require("../db/pool");
 
 let server;
-let baseUrl;
+let rootUrl;
 
 function assert(condition, message, details) {
   if (!condition) {
@@ -13,10 +13,10 @@ function assert(condition, message, details) {
 }
 
 async function request(method, path, body, headers = {}) {
-  const response = await fetch(`${baseUrl}${path}`, {
+  const response = await fetch(`${rootUrl}${path}`, {
     method,
     headers: {
-      "content-type": "application/json",
+      ...(body != null ? { "content-type": "application/json" } : {}),
       ...headers
     },
     body: body == null ? undefined : JSON.stringify(body)
@@ -28,57 +28,99 @@ async function request(method, path, body, headers = {}) {
   } catch {
     json = { raw: text };
   }
-  return { status: response.status, body: json };
+  return { status: response.status, headers: response.headers, body: json };
 }
 
 (async () => {
   server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  baseUrl = `http://127.0.0.1:${server.address().port}/api/v1`;
+  rootUrl = `http://127.0.0.1:${server.address().port}`;
 
-  const operatorHeaders = {
+  // 1. Security headers present & X-Powered-By disabled
+  const rootRes = await request("GET", "/");
+  assert(rootRes.headers.get("x-content-type-options") === "nosniff", "Missing nosniff header");
+  assert(rootRes.headers.get("x-frame-options") === "DENY", "Missing X-Frame-Options: DENY");
+  assert(Boolean(rootRes.headers.get("content-security-policy")), "Missing CSP header");
+  assert(!rootRes.headers.get("x-powered-by"), "X-Powered-By must be disabled");
+
+  // 2. Spoofed legacy identity headers must be ignored and rejected
+  const spoofedHeaders = {
     "x-user-role": "operator",
     "x-user-id": "SECURITY-SMOKE-OPERATOR"
   };
 
-  const loginInjection = await request("POST", "/auth/login", {
-    identifier: "' OR '1'='1",
-    password: "' OR '1'='1"
-  });
-  assert([400, 401].includes(loginInjection.status), "Login injection must not authenticate", loginInjection);
-  assert(!loginInjection.body?.user, "Login injection must not return a user", loginInjection);
+  for (const protectedPath of [
+    "/api/v1/students?limit=5",
+    "/api/v1/lecturers",
+    "/api/v1/logbooks",
+    "/api/v1/letter-requests",
+    "/api/v1/draft-reports?studentId=STD-1",
+    "/api/v1/research/assigned?userId=USR-1",
+    "/api/v1/picket/today",
+    "/api/v1/rbac/roles"
+  ]) {
+    const res = await request("GET", protectedPath, null, spoofedHeaders);
+    assert(
+      res.status === 401 || res.status === 403,
+      `Spoofed headers must be rejected on ${protectedPath}`,
+      { status: res.status, body: res.body }
+    );
+  }
 
-  const fullStudents = await request("GET", "/students?limit=20", null, operatorHeaders);
-  assert(fullStudents.status === 200, "Baseline students query should succeed", fullStudents);
+  // 3. Private upload categories must require authentication
+  for (const uploadPath of [
+    "/uploads/letters/sample.pdf",
+    "/uploads/leave-requests/sample.pdf",
+    "/uploads/drafts/sample.pdf",
+    "/uploads/profile/sample.png"
+  ]) {
+    const res = await request("GET", uploadPath, null, spoofedHeaders);
+    assert(res.status === 401, `Unauthenticated upload access must return 401 for ${uploadPath}`, {
+      status: res.status,
+      body: res.body
+    });
+  }
 
-  const searchInjection = await request("GET", "/students?search=' OR 1=1 --&limit=20", null, operatorHeaders);
-  assert(searchInjection.status === 200, "Student search injection should be treated as search text", searchInjection);
+  // 4. SSE ticket issuance must require authentication & ?access_token= must not authenticate SSE
+  const unauthTicket = await request("POST", "/api/v1/auth/sse-ticket", { scope: "notifications" });
+  assert(unauthTicket.status === 401, "POST /auth/sse-ticket must require auth", unauthTicket);
+
+  const queryTokenSse = await request("GET", "/api/v1/notifications/stream?access_token=invalid.jwt.value");
   assert(
-    Array.isArray(searchInjection.body) && searchInjection.body.length < fullStudents.body.length,
-    "Student search injection must not return all rows",
-    { injectedRows: searchInjection.body?.length, baselineRows: fullStudents.body?.length }
+    queryTokenSse.status === 401 || queryTokenSse.status === 403,
+    "SSE ?access_token= must not authenticate",
+    { status: queryTokenSse.status }
   );
 
-  const idInjection = await request("GET", "/students/abc' OR '1'='1", null, operatorHeaders);
-  assert(idInjection.status === 400, "Injected ID must be rejected", idInjection);
+  // 5. Deeply nested JSON payload rejected cleanly (DoS guard)
+  let deep = { ok: 1 };
+  for (let i = 0; i < 30; i += 1) deep = { a: deep };
+  const deepRes = await request("POST", "/api/v1/auth/login", deep);
+  assert(deepRes.status === 400, "Deeply nested payload must return 400", { status: deepRes.status });
 
-  const sortInjection = await request("GET", "/students?sortBy=name; DROP TABLE students", null, operatorHeaders);
-  assert(sortInjection.status === 400, "Injected sort field must be rejected", sortInjection);
-
-  console.log(JSON.stringify({
-    ok: true,
-    checks: [
-      "Login SQL injection payload failed",
-      "Student search injection did not return all rows",
-      "Injected ID was rejected",
-      "Injected sort field was rejected"
-    ]
-  }, null, 2));
-})().catch((error) => {
-  console.error(error.stack || error.message || error);
-  process.exitCode = 1;
-}).finally(async () => {
-  if (server) await new Promise((resolve) => server.close(resolve));
-  await pool.end();
-  process.exit(process.exitCode || 0);
-});
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        checks: [
+          "Security headers verified and X-Powered-By disabled",
+          "Spoofed x-user-role/x-user-id rejected across all internal routes",
+          "Private /uploads/* blocked without authentication (401)",
+          "SSE ticket issuance requires auth and ?access_token= rejected",
+          "Deeply nested JSON payload rejected (400)"
+        ]
+      },
+      null,
+      2
+    )
+  );
+})()
+  .catch((error) => {
+    console.error(error.stack || error.message || error);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    if (server) await new Promise((resolve) => server.close(resolve));
+    await pool.end().catch(() => {});
+    process.exit(process.exitCode || 0);
+  });

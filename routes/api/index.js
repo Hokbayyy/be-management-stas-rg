@@ -64,21 +64,24 @@ router.use("/health", healthRouter);
 router.use("/auth", authRouter);
 router.use("/rbac", rbacRouter);
 
+// Role internal lab (bukan akun "external" hasil registrasi publik event portal).
+const requireInternalRole = requireRoleStrict(["operator", "admin", "dosen", "mahasiswa"]);
+
 router.use("/students", requireStudentsAccess, studentsRouter);
 router.use("/operators", operatorsRouter);
 router.use("/lecturers", requireRoleStrict(["operator", "dosen"]), lecturersRouter);
-router.use("/research", researchRouter);
-router.use("/logbooks", logbooksRouter);
+router.use("/research", requireInternalRole, researchRouter);
+router.use("/logbooks", requireRoleStrict(["operator", "admin", "dosen", "mahasiswa"]), logbooksRouter);
 router.use("/leave-requests", requireRoleStrict(["operator", "mahasiswa", "dosen"]), leaveRequestsRouter);
-router.use("/letter-requests", letterRequestsRouter);
-router.use("/lecturer-letter-requests", letterRequestsRouter);
+router.use("/letter-requests", requireRoleStrict(["operator", "admin", "dosen", "mahasiswa"]), letterRequestsRouter);
+router.use("/lecturer-letter-requests", requireRoleStrict(["operator", "admin", "dosen", "mahasiswa"]), letterRequestsRouter);
 router.use("/letter-database", letterDatabaseRouter);
 router.use("/letter-categories", requireRoleStrict(["operator", "mahasiswa", "dosen"]), letterCategoriesRouter);
 router.use("/certificates", certificatesRouter);
 router.use("/audit-logs", requireRoleStrict(["operator"]), auditLogsRouter);
 router.use("/dashboard", dashboardRouter);
 router.use("/attendance", attendanceRouter);
-router.use("/draft-reports", draftReportsRouter);
+router.use("/draft-reports", requireRoleStrict(["operator", "admin", "dosen", "mahasiswa"]), draftReportsRouter);
 router.use("/draft-report-types", requireRoleStrict(["operator", "mahasiswa", "dosen"]), draftReportTypesRouter);
 router.use("/profile", profileRouter);
 router.use("/notifications", notificationsRouter);
@@ -96,11 +99,11 @@ router.use("/cleanup", requireRoleStrict(["operator"]), cleanupRouter);
 router.use("/monitoring", requireRoleStrict(["operator"]), monitoringRouter);
 router.use("/withdrawal-requests", requireRoleStrict(["operator", "mahasiswa", "dosen"]), withdrawalRequestsRouter);
 router.use("/activities", requireRoleStrict(["operator"]), activitiesRouter);
-router.use("/picket", picketRouter);
+router.use("/picket", requireRoleStrict(["operator", "admin", "mahasiswa"]), picketRouter);
 router.use("/graduation-submissions", requireRoleStrict(["mahasiswa", "operator", "admin", "dosen"]), graduationSubmissionsRouter);
 router.use("/reactivations", requireRoleStrict(["mahasiswa", "operator", "admin"]), reactivationsRouter);
 router.use("/document-center", documentCenterRouter);
-router.use("/evaluations", evaluationsRouter);
+router.use("/evaluations", requireInternalRole, evaluationsRouter);
 router.use("/surveys", surveysRouter);
 
 // STAS-RG Event Portal routes

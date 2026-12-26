@@ -42,10 +42,8 @@ const allocationStatus = `(
   ORDER BY (r.status = 'Disetujui') DESC LIMIT 1
 )`;
 
-const EVIDENCE_UPLOAD_DIR = path.join(
-  __dirname,
-  "../../public/uploads/wfh-quota-requests"
-);
+const { getPrivateUploadDir, removeUploadFileFromAllRoots } = require("../../utils/privateUploadGuard");
+const EVIDENCE_UPLOAD_DIR = getPrivateUploadDir("wfh-quota-requests");
 
 const MAX_EVIDENCE_SIZE = 5 * 1024 * 1024;
 
@@ -135,7 +133,10 @@ function validateEvidencePayload(fileDataUrl, originalFileName) {
   }
 
   const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
-  const baseName = sanitizeFilenameBase(originalFileName);
+  const { assertValidUploadedBuffer, capFilenameBase } = require("../../utils/uploadSecurity");
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file bukti kerja tidak sesuai dengan tipe yang diunggah.");
+
+  const baseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const storedFileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${baseName}${extension}`;
   const displayName = String(originalFileName || `${baseName}${extension}`).trim().slice(0, 200);
 
@@ -154,15 +155,10 @@ async function writeEvidenceFile(validated) {
 }
 
 async function removeEvidenceFile(evidenceUrl) {
-  const normalized = String(evidenceUrl || "").trim();
-  if (!normalized.startsWith("/uploads/wfh-quota-requests/")) return;
-  const targetPath = path.join(EVIDENCE_UPLOAD_DIR, path.basename(normalized));
   try {
-    await fs.unlink(targetPath);
-  } catch (err) {
-    if (err?.code !== "ENOENT") {
-      // Ignore cleanup errors so primary operation result stays consistent
-    }
+    await removeUploadFileFromAllRoots("wfh-quota-requests", evidenceUrl);
+  } catch {
+    // Ignore cleanup errors so primary operation result stays consistent
   }
 }
 

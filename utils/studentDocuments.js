@@ -3,7 +3,8 @@ const path = require("path");
 const crypto = require("crypto");
 const { query } = require("../db/pool");
 
-const STUDENT_DOCUMENT_UPLOAD_DIR = path.join(__dirname, "../public/uploads/student-documents");
+const { getPrivateUploadDir, removeUploadFileFromAllRoots } = require("./privateUploadGuard");
+const STUDENT_DOCUMENT_UPLOAD_DIR = getPrivateUploadDir("student-documents");
 const MAX_STUDENT_DOCUMENT_BYTES = 10 * 1024 * 1024;
 
 const STUDENT_DOCUMENT_TYPES = Object.freeze({
@@ -120,14 +121,7 @@ function resolveStudentDocumentPath(fileUrl) {
 }
 
 async function removeStudentDocumentFile(fileUrl) {
-  const targetPath = resolveStudentDocumentPath(fileUrl);
-  if (!targetPath) return;
-
-  try {
-    await fs.unlink(targetPath);
-  } catch (error) {
-    if (error?.code !== "ENOENT") throw error;
-  }
+  await removeUploadFileFromAllRoots("student-documents", fileUrl);
 }
 
 async function saveStudentDocumentFile(fileDataUrl, fileName) {
@@ -169,9 +163,12 @@ async function saveStudentDocumentFile(fileDataUrl, fileName) {
     throw error;
   }
 
+  const { assertValidUploadedBuffer, capFilenameBase } = require("./uploadSecurity");
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file dokumen mahasiswa tidak sesuai dengan tipe yang diunggah.");
+
   await fs.mkdir(STUDENT_DOCUMENT_UPLOAD_DIR, { recursive: true });
 
-  const safeBaseName = sanitizeFilenameBase(fileName);
+  const safeBaseName = capFilenameBase(sanitizeFilenameBase(fileName), 60);
   const finalFileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeBaseName}${extension}`;
   const finalPath = path.join(STUDENT_DOCUMENT_UPLOAD_DIR, finalFileName);
 

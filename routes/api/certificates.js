@@ -19,7 +19,8 @@ const {
 } = require("../../utils/eventPortalHelpers");
 
 const router = express.Router();
-const CERT_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/certificates");
+const { getPrivateUploadDir } = require("../../utils/privateUploadGuard");
+const CERT_UPLOAD_DIR = getPrivateUploadDir("certificates");
 const ALLOWED_CERT_FILE_TYPES = {
   "application/pdf": ".pdf",
   "image/png": ".png",
@@ -97,8 +98,11 @@ async function saveCertificateFile(fileDataUrl, originalFileName) {
     throw error;
   }
 
+  const { assertValidUploadedBuffer, capFilenameBase } = require("../../utils/uploadSecurity");
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file sertifikat tidak sesuai dengan format PDF, PNG, atau JPG.");
+
   await fs.mkdir(CERT_UPLOAD_DIR, { recursive: true });
-  const cleanBaseName = sanitizeFilenameBase(originalFileName);
+  const cleanBaseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const finalName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${cleanBaseName}${extension}`;
   await fs.writeFile(path.join(CERT_UPLOAD_DIR, finalName), buffer);
   return `/uploads/certificates/${finalName}`;
@@ -319,6 +323,20 @@ router.post(
       if (!myStudentId || String(myStudentId) !== String(resolvedStudentId)) {
         return res.status(403).json({ message: "Mahasiswa hanya bisa mengajukan sertifikat untuk dirinya sendiri." });
       }
+      const memberCheck = await query(
+        `
+        SELECT 1
+        FROM research_memberships
+        WHERE project_id = $1
+          AND user_id = $2
+          AND COALESCE(status, 'Aktif') <> 'Ditolak'
+        LIMIT 1
+        `,
+        [projectId, requesterUserId]
+      );
+      if (memberCheck.rowCount === 0) {
+        return res.status(403).json({ message: "Anda tidak terdaftar sebagai anggota pada riset ini." });
+      }
     } else if (role === "dosen") {
       const allowed = await canDosenAccessProject(requesterUserId, projectId);
       if (!allowed) {
@@ -328,7 +346,9 @@ router.post(
       return res.status(403).json({ message: "Role tidak diizinkan mengajukan sertifikat." });
     }
 
-    const effectiveRequestedBy = requestedBy || requesterUserId || null;
+    // Identitas pengaju selalu diambil dari sesi terverifikasi (abaikan requestedBy dari body).
+    void requestedBy;
+    const effectiveRequestedBy = requesterUserId || null;
 
     await query(
       `

@@ -34,9 +34,14 @@ test("subscribeUserNotifications delivers events per user and cleans up on unsub
   assert.equal(receivedA.length, 3);
 });
 
-test("app.js allows access_token query param on SSE notification and chat streams", () => {
+test("app.js authenticates SSE notification and chat streams via single-use sse_ticket instead of query access_token", () => {
   const appSource = fs.readFileSync(path.join(rootDir, "app.js"), "utf8");
-  assert.match(appSource, /\/chat\\\/mqtt-stream\|\\\/notifications\\\/stream/);
+  const ticketStoreSource = fs.readFileSync(path.join(rootDir, "utils/sseTicketStore.js"), "utf8");
+  assert.ok(appSource.includes("resolveSseScopeFromPath"));
+  assert.ok(appSource.includes("consumeSseTicket"));
+  assert.ok(!appSource.includes("req.query.access_token"));
+  assert.match(ticketStoreSource, /notifications\\\/stream/);
+  assert.match(ticketStoreSource, /chat\\\/mqtt-stream/);
 });
 
 test("dashboard and attendance memoize runtime schema guards instead of running DDL on every request", () => {

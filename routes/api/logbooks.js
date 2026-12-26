@@ -11,7 +11,8 @@ const { requireSafeId } = require("../../utils/securityValidation");
 const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
-const LOGBOOK_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/logbooks");
+const { getPrivateUploadDir, removeUploadFileFromAllRoots } = require("../../utils/privateUploadGuard");
+const LOGBOOK_UPLOAD_DIR = getPrivateUploadDir("logbooks");
 const MAX_LOGBOOK_ATTACHMENT_SIZE = 10 * 1024 * 1024;
 const ALLOWED_LOGBOOK_FILE_TYPES = {
   "application/pdf": ".pdf",
@@ -91,23 +92,18 @@ function sanitizeFilenameBase(name) {
     .toLowerCase() || "lampiran-logbook";
 }
 
+const {
+  assertValidUploadedBuffer,
+  capFilenameBase,
+  resolveContainedUploadPath
+} = require("../../utils/uploadSecurity");
+
 function resolveLogbookAttachmentPath(fileUrl) {
-  const normalizedUrl = String(fileUrl || "").trim();
-  if (!normalizedUrl.startsWith("/uploads/logbooks/")) return null;
-  return path.join(LOGBOOK_UPLOAD_DIR, normalizedUrl.replace("/uploads/logbooks/", ""));
+  return resolveContainedUploadPath(LOGBOOK_UPLOAD_DIR, "/uploads/logbooks/", fileUrl);
 }
 
 async function removeLogbookAttachment(fileUrl) {
-  const targetPath = resolveLogbookAttachmentPath(fileUrl);
-  if (!targetPath) return;
-
-  try {
-    await fs.unlink(targetPath);
-  } catch (error) {
-    if (error?.code !== "ENOENT") {
-      throw error;
-    }
-  }
+  await removeUploadFileFromAllRoots("logbooks", fileUrl);
 }
 
 async function saveLogbookAttachment(fileDataUrl, originalFileName) {
@@ -148,8 +144,10 @@ async function saveLogbookAttachment(fileDataUrl, originalFileName) {
     throw error;
   }
 
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file lampiran tidak cocok dengan tipe file yang diizinkan.");
+
   await fs.mkdir(LOGBOOK_UPLOAD_DIR, { recursive: true });
-  const baseName = sanitizeFilenameBase(originalFileName);
+  const baseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${baseName}${extension}`;
   await fs.writeFile(path.join(LOGBOOK_UPLOAD_DIR, fileName), buffer);
 
@@ -184,6 +182,8 @@ router.get(
         });
       }
       studentId = studentRecord.id;
+    } else if (role !== "dosen" && role !== "operator" && role !== "admin") {
+      return res.status(403).json({ message: "Akses ditolak." });
     } else if (req.query.studentId) {
       const requestedStudentId = String(req.query.studentId).trim();
       studentId = (await resolveStudentId(requestedStudentId)) || requestedStudentId;
@@ -700,15 +700,25 @@ router.delete(
     const { logbookId, commentId } = req.params;
     const safeLogbookId = requireSafeId(logbookId, "logbookId");
     const safeCommentId = requireSafeId(commentId, "commentId");
+    const requesterId = String(req.authUser?.id || "").trim();
+    if (!requesterId) {
+      return res.status(401).json({ message: "Autentikasi diperlukan." });
+    }
 
     // Verify the comment belongs to the specified logbook entry
     const commentCheck = await query(
-      "SELECT id FROM logbook_comments WHERE id = $1 AND logbook_entry_id = $2",
+      "SELECT id, author_id FROM logbook_comments WHERE id = $1 AND logbook_entry_id = $2",
       [safeCommentId, safeLogbookId]
     );
 
     if (commentCheck.rowCount === 0) {
       return res.status(404).json({ message: "Komentar tidak ditemukan." });
+    }
+
+    const deleterRole = extractRole(req);
+    const isCommentAuthor = String(commentCheck.rows[0].author_id || "") === requesterId;
+    if (!isCommentAuthor && deleterRole !== "operator" && deleterRole !== "admin") {
+      return res.status(403).json({ message: "Anda hanya dapat menghapus komentar milik sendiri." });
     }
 
     await query("DELETE FROM logbook_comments WHERE id = $1", [safeCommentId]);

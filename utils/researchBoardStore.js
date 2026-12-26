@@ -3,7 +3,8 @@ const fs = require("fs/promises");
 const path = require("path");
 const { query } = require("../db/pool");
 
-const BOARD_TASK_UPLOAD_DIR = path.join(__dirname, "../public/uploads/board-tasks");
+const { getPrivateUploadDir, removeUploadFileFromAllRoots } = require("./privateUploadGuard");
+const BOARD_TASK_UPLOAD_DIR = getPrivateUploadDir("board-tasks");
 const MAX_BOARD_ATTACHMENT_SIZE = 15 * 1024 * 1024;
 const ALLOWED_BOARD_ATTACHMENT_TYPES = {
   "application/pdf": ".pdf",
@@ -520,16 +521,7 @@ function resolveBoardAttachmentPath(fileUrl) {
 }
 
 async function removeBoardAttachmentFile(fileUrl) {
-  const targetPath = resolveBoardAttachmentPath(fileUrl);
-  if (!targetPath) return;
-
-  try {
-    await fs.unlink(targetPath);
-  } catch (error) {
-    if (error?.code !== "ENOENT") {
-      throw error;
-    }
-  }
+  await removeUploadFileFromAllRoots("board-tasks", fileUrl);
 }
 
 async function saveBoardAttachmentFile(fileDataUrl, originalFileName) {
@@ -569,8 +561,11 @@ async function saveBoardAttachmentFile(fileDataUrl, originalFileName) {
     throw error;
   }
 
+  const { assertValidUploadedBuffer, capFilenameBase } = require("./uploadSecurity");
+  assertValidUploadedBuffer(buffer, mimeType, "Isi file lampiran task tidak sesuai dengan tipe yang diunggah.");
+
   await fs.mkdir(BOARD_TASK_UPLOAD_DIR, { recursive: true });
-  const baseName = sanitizeFilenameBase(originalFileName);
+  const baseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
   const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${baseName}${extension}`;
   await fs.writeFile(path.join(BOARD_TASK_UPLOAD_DIR, fileName), buffer);
 

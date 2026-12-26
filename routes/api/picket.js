@@ -81,7 +81,9 @@ async function resolveAllowedStudentId(req, inputStudentId) {
   const role = extractRole(req);
   const manager = await canManagePicket(req);
 
-  if (role === "mahasiswa" && !manager) {
+  if (!manager) {
+    // Selain operator/admin/PIC piket, hanya boleh akses data milik sendiri.
+    if (role !== "mahasiswa") return null;
     return resolveStudentId(req.authUser?.id);
   }
 
@@ -99,8 +101,8 @@ async function assertStudentScope(req, inputStudentId) {
     throw error;
   }
 
-  if (role === "mahasiswa" && !manager) {
-    const ownStudentId = await resolveStudentId(req.authUser?.id);
+  if (!manager) {
+    const ownStudentId = role === "mahasiswa" ? await resolveStudentId(req.authUser?.id) : null;
     if (ownStudentId !== resolvedInput) {
       const error = new Error("Anda hanya dapat mengakses data piket sendiri.");
       error.statusCode = 403;
@@ -456,7 +458,7 @@ router.patch(
     const id = requireSafeId(req.params.id, "id");
     const submission = await reviewPicketSubmission(id, {
       ...(req.body || {}),
-      reviewedBy: req.body?.reviewedBy || req.body?.reviewed_by || req.authUser?.id || null
+      reviewedBy: req.authUser?.id || null
     });
     if (!submission) return res.status(404).json({ message: "Submission piket tidak ditemukan." });
     return res.json(submission);
@@ -498,7 +500,7 @@ router.patch(
     const id = requireSafeId(req.params.id, "id");
     const item = await reviewPicketLeaveRequest(id, {
       ...(req.body || {}),
-      reviewedBy: req.body?.reviewedBy || req.body?.reviewed_by || req.authUser?.id || null
+      reviewedBy: req.authUser?.id || null
     });
     if (!item) return res.status(404).json({ message: "Pengajuan izin piket tidak ditemukan." });
     return res.json(item);

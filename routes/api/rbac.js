@@ -31,6 +31,7 @@ const {
 
 const router = express.Router();
 const requireOperator = requireRoleStrict(["operator", "admin"]);
+const requireInternalRbacRead = requireRoleStrict(["operator", "admin", "dosen", "mahasiswa"]);
 
 function getActorContext(req) {
   return {
@@ -75,6 +76,7 @@ router.get(
 
 router.get(
   "/permissions",
+  requireInternalRbacRead,
   asyncHandler(async (req, res) => {
     const permissions = await listPermissions();
     res.json(permissions);
@@ -128,6 +130,7 @@ router.post(
 
 router.get(
   "/context-roles",
+  requireInternalRbacRead,
   asyncHandler(async (req, res) => {
     const { scopeType, category } = req.query;
     const roles = await listContextRoles({ scopeType, category });
@@ -141,8 +144,11 @@ router.get(
 
 router.get(
   "/roles",
+  requireInternalRbacRead,
   asyncHandler(async (req, res) => {
-    const includeArchived = req.query.includeArchived === "true";
+    const actorRole = extractRole(req);
+    const includeArchived =
+      (actorRole === "operator" || actorRole === "admin") && req.query.includeArchived === "true";
     const { category, scopeType, limit, offset } = req.query;
     const roles = await listRoles({ includeArchived, category, scopeType, limit, offset });
     res.json(roles);
@@ -184,6 +190,7 @@ router.post(
 
 router.get(
   "/roles/:id",
+  requireInternalRbacRead,
   asyncHandler(async (req, res) => {
     const id = requireSafeId(req.params.id);
     const role = await getRoleById(id);
@@ -248,6 +255,7 @@ router.post(
 
 router.get(
   "/roles/:id/permissions",
+  requireInternalRbacRead,
   asyncHandler(async (req, res) => {
     const id = requireSafeId(req.params.id);
     const result = await getRolePermissions(id);

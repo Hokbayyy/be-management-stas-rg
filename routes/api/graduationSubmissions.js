@@ -621,11 +621,12 @@ router.get("/", asyncHandler(async (req, res) => {
     const lecturerRes = await query("SELECT id FROM lecturers WHERE user_id = $1", [req.authUser.id]);
     const lecturerId = lecturerRes.rows[0]?.id;
     if (lecturerId) {
+      params.push(lecturerId);
       clauses.push(`gs.id IN (
         SELECT gsp.submission_id 
         FROM graduation_submission_projects gsp
         JOIN research_projects rp ON rp.id = gsp.project_id
-        WHERE rp.supervisor_lecturer_id = '${lecturerId}'
+        WHERE rp.supervisor_lecturer_id = $${params.length}
       )`);
     } else {
       clauses.push(`1 = 0`);
@@ -700,15 +701,6 @@ router.get(
       activeProjects,
       savedProjects: saved.projects
     }));
-  })
-);
-
-router.get(
-  "/debug-dump",
-  asyncHandler(async (req, res) => {
-    const studentId = req.query.studentId;
-    const result = await query("SELECT id, status, is_archived, submitted_at FROM graduation_submissions WHERE student_id = $1", [studentId]);
-    res.json(result.rows);
   })
 );
 
@@ -1436,9 +1428,12 @@ router.get("/:id", asyncHandler(async (req, res) => {
         [submissionId, lecturerId]
       );
       const validProjectIds = new Set(validProjects.rows.map(r => r.project_id));
+      if (validProjectIds.size === 0) {
+        return res.status(403).json({ message: "Akses ditolak." });
+      }
       detail.projects = detail.projects.filter(p => validProjectIds.has(p.projectId || p.project_id));
     } else {
-      detail.projects = [];
+      return res.status(403).json({ message: "Akses ditolak." });
     }
   }
 

@@ -1152,7 +1152,11 @@ router.get(
     const roleFromToken = extractRole(req);
     const queryUserId = String(req.query.userId || "");
     const requesterUserId = resolveRequesterUserId(req);
-    const userId = roleFromToken === "operator" ? queryUserId : (requesterUserId || queryUserId);
+    if (!requesterUserId) {
+      return res.status(401).json({ message: "Autentikasi diperlukan." });
+    }
+    // Hanya operator yang boleh melihat proyek milik user lain.
+    const userId = roleFromToken === "operator" && queryUserId ? queryUserId : requesterUserId;
     if (!userId) {
       return res.status(400).json({ message: "userId wajib diisi." });
     }
@@ -2480,6 +2484,15 @@ router.delete(
       });
     }
 
+    // Pastikan card benar-benar milik proyek ini sebelum menghapus komentarnya.
+    const ownedCard = await query(
+      "SELECT id FROM logbook_entries WHERE id = $1 AND project_id = $2",
+      [req.params.cardId, req.params.id]
+    );
+    if (ownedCard.rowCount === 0) {
+      return res.status(404).json({ message: "Card tidak ditemukan." });
+    }
+
     // Delete associated comments first
     await query("DELETE FROM logbook_comments WHERE logbook_entry_id = $1", [req.params.cardId]);
 
@@ -2626,6 +2639,10 @@ router.patch(
       return res.status(403).json({ message: "Akses ditolak mengubah subtask." });
     }
 
+    if (!(await ensureTaskExists(req.params.id, req.params.taskId))) {
+      return res.status(404).json({ message: "Task board tidak ditemukan." });
+    }
+
     if (!access.isManager) {
       const allowedFields = ["done"];
       const forbiddenFields = Object.keys(req.body || {}).filter((key) => !allowedFields.includes(key));
@@ -2678,6 +2695,10 @@ router.delete(
       return res.status(403).json({
         message: "Akses ditolak. Anggota biasa tidak dapat menghapus checklist."
       });
+    }
+
+    if (!(await ensureTaskExists(req.params.id, req.params.taskId))) {
+      return res.status(404).json({ message: "Task board tidak ditemukan." });
     }
 
     const result = await query(
@@ -2765,6 +2786,10 @@ router.delete(
       });
     }
 
+    if (!(await ensureTaskExists(req.params.id, req.params.taskId))) {
+      return res.status(404).json({ message: "Task board tidak ditemukan." });
+    }
+
     const result = await query(
       `
       DELETE FROM research_board_task_attachments
@@ -2798,6 +2823,10 @@ router.patch(
       return res.status(403).json({
         message: "Akses ditolak. Hanya ketua riset, dosen, atau admin yang dapat menyematkan lampiran."
       });
+    }
+
+    if (!(await ensureTaskExists(req.params.id, req.params.taskId))) {
+      return res.status(404).json({ message: "Task board tidak ditemukan." });
     }
 
     const { isPinned, caption } = req.body || {};
@@ -2889,7 +2918,8 @@ router.post(
       return res.status(404).json({ message: "Task board tidak ditemukan." });
     }
 
-    const authorId = String(req.body?.authorId || access.userId || "").trim();
+    // Penulis komentar selalu user yang sedang login (tidak boleh dipalsukan dari body).
+    const authorId = String(access.userId || "").trim();
     const text = String(req.body?.text || "").trim();
     if (!authorId || !text) {
       return res.status(400).json({ message: "authorId dan text wajib diisi." });
@@ -2901,7 +2931,7 @@ router.post(
       INSERT INTO research_board_task_comments (id, task_id, author_id, author_name, text)
       VALUES ($1, $2, $3, $4, $5)
       `,
-      [commentId, req.params.taskId, authorId, toNullableText(req.body?.authorName), text]
+      [commentId, req.params.taskId, authorId, toNullableText(req.authUser?.name || req.body?.authorName), text]
     );
 
     const updatedTask = await fetchTaskDetail(req.params.id, req.params.taskId);
@@ -3992,8 +4022,8 @@ router.patch(
     const { requestId } = req.params;
 
     const reqData = await query(
-      "UPDATE research_join_requests SET status = 'Disetujui', updated_at = NOW() WHERE id = $1 RETURNING student_id",
-      [requestId]
+      "UPDATE research_join_requests SET status = 'Disetujui', updated_at = NOW() WHERE id = $1 AND project_id = $2 RETURNING student_id",
+      [requestId, req.params.id]
     );
 
     if (reqData.rows.length === 0) {
@@ -4031,8 +4061,8 @@ router.patch(
     const { requestId } = req.params;
 
     const result = await query(
-      "UPDATE research_join_requests SET status = 'Ditolak', updated_at = NOW() WHERE id = $1",
-      [requestId]
+      "UPDATE research_join_requests SET status = 'Ditolak', updated_at = NOW() WHERE id = $1 AND project_id = $2",
+      [requestId, req.params.id]
     );
 
     if (result.rowCount === 0) {

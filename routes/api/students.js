@@ -13,6 +13,10 @@ const { getJakartaMonthBounds } = require("../../utils/jakartaWeek");
 const { resolvePhotoUrl } = require("../../utils/photoUrl");
 const crypto = require("crypto");
 const { createNotification } = require("../../utils/notificationService");
+const { revokeAllUserJwtSessions } = require("../../utils/jwtSessionStore");
+const { requireRoleStrict: requireStudentRole } = require("../../utils/roleGuard");
+// Mutasi data mahasiswa (buat/ubah/reset password/hapus/periode) hanya untuk operator/admin.
+const requireStudentWriteOperator = requireStudentRole(["operator", "admin"]);
 const {
   assignPicketDayForStudent,
   cleanupAlumniPicketData,
@@ -783,6 +787,7 @@ router.get(
 
 router.post(
   "/",
+  requireStudentWriteOperator,
   asyncHandler(async (req, res) => {
     const {
       nim,
@@ -948,6 +953,7 @@ router.post(
 
 router.put(
   "/:id",
+  requireStudentWriteOperator,
   asyncHandler(async (req, res) => {
     const id = requireSafeId(req.params.id);
 
@@ -1237,6 +1243,10 @@ router.put(
 
       await client.query("COMMIT");
 
+      if (passwordHash || isWithdrawing) {
+        await revokeAllUserJwtSessions(userId).catch(() => null);
+      }
+
       if (hasResearchSelections || isGraduating) {
         await healStudentFinalActivityCases(studentId).catch(() => null);
       }
@@ -1415,6 +1425,7 @@ router.put(
 
 router.delete(
   "/:id",
+  requireStudentWriteOperator,
   asyncHandler(async (req, res) => {
     const id = requireSafeId(req.params.id);
 
@@ -1484,6 +1495,7 @@ router.get(
 
 router.post(
   "/:id/periods",
+  requireStudentWriteOperator,
   asyncHandler(async (req, res) => {
     const studentId = requireSafeId(req.params.id);
     await ensureStudentPeriodsTable();
@@ -1532,6 +1544,7 @@ router.post(
 
 router.patch(
   "/:id/periods/:periodId",
+  requireStudentWriteOperator,
   asyncHandler(async (req, res) => {
     const studentId = requireSafeId(req.params.id);
     const periodId  = requireSafeId(req.params.periodId);
@@ -1600,6 +1613,7 @@ router.patch(
 
 router.delete(
   "/:id/periods/:periodId",
+  requireStudentWriteOperator,
   asyncHandler(async (req, res) => {
     const studentId = requireSafeId(req.params.id);
     const periodId  = requireSafeId(req.params.periodId);

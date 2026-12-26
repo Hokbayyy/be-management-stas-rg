@@ -4,11 +4,11 @@ const dotenv = require("dotenv");
 const envRoot = path.join(__dirname, "..");
 const runtimeEnv = process.env.NODE_ENV || "development";
 
-// 1) Load base .env (local/shared defaults)
-dotenv.config({ path: path.join(envRoot, ".env") });
-
-// 2) In production, allow dedicated override from .env.production
-if (runtimeEnv === "production") {
+// 1) In non-production, load local .env defaults; in production never inherit tracked dev .env
+if (runtimeEnv !== "production") {
+  dotenv.config({ path: path.join(envRoot, ".env") });
+} else {
+  // 2) In production, only load dedicated .env.production (or injected process environment variables)
   dotenv.config({ path: path.join(envRoot, ".env.production"), override: true });
 }
 
@@ -21,7 +21,7 @@ const env = {
   dbPort: Number(process.env.DB_PORT || 5432),
   dbName: process.env.DB_NAME || "stasrg",
   dbUser: process.env.DB_USER || "postgres",
-  dbPassword: process.env.DB_PASSWORD || "postgres",
+  dbPassword: process.env.DB_PASSWORD || (runtimeEnv === "production" ? "" : "postgres"),
   jwtSecret: process.env.JWT_SECRET || null,
   cookieSameSite: String(
     process.env.COOKIE_SAMESITE || (runtimeEnv === "production" ? "none" : "strict")
