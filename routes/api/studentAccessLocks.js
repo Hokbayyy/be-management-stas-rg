@@ -13,6 +13,7 @@ const {
 } = require("../../utils/studentAccessLocks");
 const { getSettingsAsync } = require("../../config/systemSettingsStore");
 const { requireSafeId } = require("../../utils/securityValidation");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
 
@@ -77,7 +78,17 @@ router.get(
       return res.status(403).json({ message: "Daftar access lock hanya untuk operator." });
     }
 
-    res.json(await listAccessLocks({ status: req.query.status, search: req.query.search || req.query.q }));
+    const rows = await listAccessLocks({ status: req.query.status, search: req.query.search || req.query.q });
+    res.json(
+      rows.map((row) => {
+        const studentPhotoUrl = resolvePhotoUrl(req, row.studentPhotoUrl || row.student_photo_url);
+        return {
+          ...row,
+          studentPhotoUrl,
+          student_photo_url: studentPhotoUrl
+        };
+      })
+    );
   })
 );
 

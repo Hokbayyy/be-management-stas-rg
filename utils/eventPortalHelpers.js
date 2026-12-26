@@ -134,14 +134,15 @@ function toIsoOrNull(value) {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
+const { getRequestBaseUrl } = require("./photoUrl");
+
 function resolvePublicUrl(req, value) {
   const raw = String(value || "").trim();
   if (!raw) return null;
   if (/^https?:\/\//i.test(raw)) return raw;
   if (raw.startsWith("/")) {
-    const protocol = req?.headers?.["x-forwarded-proto"] || req?.protocol || "http";
-    const host = req?.headers?.["x-forwarded-host"] || req?.headers?.host;
-    return host ? `${protocol}://${host}${raw}` : raw;
+    const baseUrl = getRequestBaseUrl(req);
+    return baseUrl ? `${baseUrl}${raw}` : raw;
   }
   return raw;
 }

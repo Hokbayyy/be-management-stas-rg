@@ -3,6 +3,7 @@ const asyncHandler = require("../../utils/asyncHandler");
 const { query } = require("../../db/pool");
 const { extractRole } = require("../../utils/roleGuard");
 const { resolveStudentId } = require("../../utils/studentResolver");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 const fs = require("fs/promises");
 const path = require("path");
 const crypto = require("crypto");
@@ -216,6 +217,7 @@ router.get(
         s.id AS student_id,
         su.name AS student_name,
         su.initials AS student_initials,
+        su.photo_url AS student_photo_url,
         s.nim,
         rp.id AS project_id,
         COALESCE(rp.short_title, rp.title) AS project_name,
@@ -258,7 +260,16 @@ router.get(
       params
     );
 
-    res.json(result.rows);
+    res.json(
+      result.rows.map((row) => {
+        const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url);
+        return {
+          ...row,
+          student_photo_url: studentPhotoUrl,
+          studentPhotoUrl
+        };
+      })
+    );
   })
 );
 

@@ -1,6 +1,7 @@
 const express = require("express");
 const asyncHandler = require("../../utils/asyncHandler");
 const { query } = require("../../db/pool");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
 
@@ -22,7 +23,7 @@ router.get(
     // 1. Find students with Low Attendance (Hours < Target)
     // We rely on the cached 'jam_minggu_ini' and 'jam_minggu_target' in students table
     const lowAttendanceQuery = `
-      SELECT s.id, s.user_id, u.name, s.nim, u.initials, s.tipe,
+      SELECT s.id, s.user_id, u.name, s.nim, u.initials, u.photo_url, s.tipe,
              s.jam_minggu_ini as hours_logged,
              s.jam_minggu_target as hours_target,
              s.status
@@ -38,7 +39,7 @@ router.get(
     // 2. Find students with Low Logbook (Count < Target)
     // We count entries in the current month
     const lowLogbookQuery = `
-      SELECT s.id, s.user_id, u.name, s.nim, u.initials,
+      SELECT s.id, s.user_id, u.name, s.nim, u.initials, u.photo_url,
              COUNT(le.id) as logbook_count,
              COALESCE(s.logbook_count, 0) as total_logbook
       FROM students s
@@ -46,7 +47,7 @@ router.get(
       LEFT JOIN logbook_entries le ON le.student_id = s.id
         AND le.date >= $1
       WHERE s.status = 'Aktif'
-      GROUP BY s.id, u.name, s.nim, u.initials
+      GROUP BY s.id, u.name, s.nim, u.initials, u.photo_url
       HAVING COUNT(le.id) < 4
       ORDER BY COUNT(le.id) ASC
       LIMIT 500
@@ -57,10 +58,19 @@ router.get(
       query(lowLogbookQuery, [startOfMonth])
     ]);
 
+    const attachPhoto = (row) => {
+      const photoUrl = resolvePhotoUrl(req, row.photo_url);
+      return {
+        ...row,
+        photo_url: photoUrl,
+        photoUrl
+      };
+    };
+
     res.json({
       timestamp: now.toISOString(),
-      lowAttendance: attendanceResult.rows,
-      lowLogbook: logbookResult.rows
+      lowAttendance: attendanceResult.rows.map(attachPhoto),
+      lowLogbook: logbookResult.rows.map(attachPhoto)
     });
   })
 );

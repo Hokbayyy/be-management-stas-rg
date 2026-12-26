@@ -27,6 +27,7 @@ const {
   verifyResearchChatAccess
 } = require("../../utils/researchChatService");
 const { requireSafeId } = require("../../utils/securityValidation");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 const {
   healStudentFinalActivityCases
 } = require("../../utils/documentCenterFinalActivity");
@@ -781,7 +782,7 @@ async function getRequiredEvaluationMembers(projectId, sprintId, executor = quer
   const result = await runResearchQuery(
     executor,
     `
-    SELECT DISTINCT u.id, u.name, u.initials, u.role,
+    SELECT DISTINCT u.id, u.name, u.initials, u.photo_url, u.role,
            COALESCE(rm.member_type, CASE WHEN u.role = 'mahasiswa' THEN 'Mahasiswa' ELSE 'Dosen' END) AS member_type,
            COALESCE(rm.peran, '') AS peran
     FROM users u
@@ -806,6 +807,8 @@ async function getRequiredEvaluationMembers(projectId, sprintId, executor = quer
     user_id: row.id,
     name: row.name,
     initials: row.initials,
+    photo_url: row.photo_url || null,
+    photoUrl: row.photo_url || null,
     role: row.role,
     memberType: row.member_type,
     member_type: row.member_type,
@@ -1212,7 +1215,17 @@ router.get(
       );
     }
 
-    res.json(result.rows.map(withResearchDocumentFields));
+    res.json(
+      result.rows.map((row) => {
+        const mapped = withResearchDocumentFields(row);
+        const supervisorPhotoUrl = resolvePhotoUrl(req, mapped.supervisor_photo_url);
+        return {
+          ...mapped,
+          supervisor_photo_url: supervisorPhotoUrl,
+          supervisorPhotoUrl
+        };
+      })
+    );
   })
 );
 
@@ -1407,7 +1420,7 @@ router.get(
                rp.progress, rp.category, rp.description, rp.funding, rp.repositori, rp.attachment_link,
                rp.research_type, rp.agreement_type, rp.agreement_start_date, rp.agreement_end_date, rp.agreement_file_url,
                rp.proposal_file_url, rp.rab_file_url,
-               l.id AS supervisor_id, u.name AS supervisor_name, u.initials AS supervisor_initials
+               l.id AS supervisor_id, u.name AS supervisor_name, u.initials AS supervisor_initials, u.photo_url AS supervisor_photo_url
                ${meetingCols}
         FROM research_projects rp
         LEFT JOIN lecturers l ON l.id = rp.supervisor_lecturer_id
@@ -1431,7 +1444,7 @@ router.get(
                rp.progress, rp.category, rp.description, rp.funding, rp.repositori, rp.attachment_link,
                rp.research_type, rp.agreement_type, rp.agreement_start_date, rp.agreement_end_date, rp.agreement_file_url,
                rp.proposal_file_url, rp.rab_file_url,
-               l.id AS supervisor_id, u.name AS supervisor_name, u.initials AS supervisor_initials
+               l.id AS supervisor_id, u.name AS supervisor_name, u.initials AS supervisor_initials, u.photo_url AS supervisor_photo_url
                ${meetingCols}
         FROM research_projects rp
         LEFT JOIN lecturers l ON l.id = rp.supervisor_lecturer_id
@@ -1457,7 +1470,7 @@ router.get(
                rp.progress, rp.category, rp.description, rp.funding, rp.repositori, rp.attachment_link,
                rp.research_type, rp.agreement_type, rp.agreement_start_date, rp.agreement_end_date, rp.agreement_file_url,
                rp.proposal_file_url, rp.rab_file_url,
-               l.id AS supervisor_id, u.name AS supervisor_name, u.initials AS supervisor_initials
+               l.id AS supervisor_id, u.name AS supervisor_name, u.initials AS supervisor_initials, u.photo_url AS supervisor_photo_url
                ${meetingCols}
         FROM research_projects rp
         LEFT JOIN lecturers l ON l.id = rp.supervisor_lecturer_id
@@ -1473,7 +1486,17 @@ router.get(
       );
     }
 
-    res.json(result.rows.map(withResearchDocumentFields));
+    res.json(
+      result.rows.map((row) => {
+        const mapped = withResearchDocumentFields(row);
+        const supervisorPhotoUrl = resolvePhotoUrl(req, mapped.supervisor_photo_url);
+        return {
+          ...mapped,
+          supervisor_photo_url: supervisorPhotoUrl,
+          supervisorPhotoUrl
+        };
+      })
+    );
   })
 );
 
@@ -1501,7 +1524,16 @@ router.get(
       [req.params.id]
     );
 
-    res.json(result.rows);
+    res.json(
+      result.rows.map((row) => {
+        const photoUrl = resolvePhotoUrl(req, row.photo_url);
+        return {
+          ...row,
+          photo_url: photoUrl,
+          photoUrl
+        };
+      })
+    );
   })
 );
 
@@ -1524,7 +1556,16 @@ router.get(
       [req.params.id]
     );
 
-    res.json(result.rows);
+    res.json(
+      result.rows.map((row) => {
+        const photoUrl = resolvePhotoUrl(req, row.photo_url);
+        return {
+          ...row,
+          photo_url: photoUrl,
+          photoUrl
+        };
+      })
+    );
   })
 );
 
@@ -3913,7 +3954,7 @@ router.get(
     const result = await query(
       `
       SELECT rjr.id, rjr.project_id, rjr.student_id, rjr.status, rjr.created_at,
-             u.name AS student_name, s.nim
+             u.name AS student_name, u.initials AS student_initials, u.photo_url AS student_photo_url, s.nim
       FROM research_join_requests rjr
       JOIN users u ON u.id = rjr.student_id
       JOIN students s ON s.user_id = rjr.student_id
@@ -3923,7 +3964,16 @@ router.get(
       [req.params.id]
     );
 
-    res.json(result.rows);
+    res.json(
+      result.rows.map((row) => {
+        const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url);
+        return {
+          ...row,
+          student_photo_url: studentPhotoUrl,
+          studentPhotoUrl
+        };
+      })
+    );
   })
 );
 
@@ -4503,10 +4553,17 @@ router.get(
         userId,
         name: access.senderName,
         role: access.senderRole,
-        peran: access.senderPeran
+        peran: access.senderPeran,
+        photoUrl: resolvePhotoUrl(req, access.user?.photo_url)
       },
-      members: history.members,
-      messages: history.messages
+      members: (history.members || []).map((member) => ({
+        ...member,
+        photoUrl: resolvePhotoUrl(req, member.photoUrl)
+      })),
+      messages: (history.messages || []).map((msg) => ({
+        ...msg,
+        senderPhotoUrl: resolvePhotoUrl(req, msg.senderPhotoUrl)
+      }))
     });
   })
 );
@@ -4527,7 +4584,12 @@ router.post(
       qos
     });
 
-    res.status(201).json(published);
+    res.status(201).json({
+      ...published,
+      message: published?.message
+        ? { ...published.message, senderPhotoUrl: resolvePhotoUrl(req, published.message.senderPhotoUrl) }
+        : published?.message
+    });
   })
 );
 
@@ -4548,7 +4610,12 @@ router.patch(
       message
     });
 
-    res.json(updated);
+    res.json({
+      ...updated,
+      message: updated?.message
+        ? { ...updated.message, senderPhotoUrl: resolvePhotoUrl(req, updated.message.senderPhotoUrl) }
+        : updated?.message
+    });
   })
 );
 

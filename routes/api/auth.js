@@ -7,6 +7,7 @@ const asyncHandler = require("../../utils/asyncHandler");
 const { query } = require("../../db/pool");
 const env = require("../../config/env");
 const { getAuthCookieOptions } = require("../../utils/authCookieOptions");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 const {
   createJwtSession,
   generateSessionId,
@@ -232,7 +233,7 @@ router.post(
 
     const result = await query(
       `
-      SELECT u.id, u.name, u.initials, u.email, u.role, u.prodi, u.institution, u.password_hash, u.is_active,
+      SELECT u.id, u.name, u.initials, u.email, u.role, u.prodi, u.institution, u.photo_url, u.password_hash, u.is_active,
              s.nim, s.tipe, s.status AS student_status, s.withdrawal_at, s.scheduled_deletion_at,
              l.nip
       FROM users u
@@ -334,6 +335,7 @@ router.post(
     }
 
     const portalRole = mapPortalRole(user.role);
+    const resolvedPhotoUrl = resolvePhotoUrl(req, user.photo_url);
 
     return res.json({
       success: true,
@@ -342,7 +344,9 @@ router.post(
         name: user.name,
         email: user.email || null,
         role: portalRole,
-        institution: user.institution || null
+        institution: user.institution || null,
+        photo_url: resolvedPhotoUrl,
+        photoUrl: resolvedPhotoUrl
       },
       user: {
         id: user.id,
@@ -353,6 +357,8 @@ router.post(
         portalRole,
         prodi: user.prodi,
         institution: user.institution || null,
+        photo_url: resolvedPhotoUrl,
+        photoUrl: resolvedPhotoUrl,
         tipe: user.role === "mahasiswa" ? user.tipe : undefined,
         status: user.role === "mahasiswa" ? user.student_status : undefined,
         studentStatus: user.role === "mahasiswa" ? user.student_status : undefined
@@ -374,7 +380,7 @@ router.get(
 
     const result = await query(
       `
-      SELECT u.id, u.name, u.initials, u.email, u.role, u.prodi, u.institution, u.is_active,
+      SELECT u.id, u.name, u.initials, u.email, u.role, u.prodi, u.institution, u.photo_url, u.is_active,
              s.fakultas AS student_fakultas,
              s.tipe AS student_tipe,
              s.status AS student_status
@@ -416,6 +422,7 @@ router.get(
 
     const portalRole = mapPortalRole(user.role);
     const resolvedInstitution = user.institution || user.student_fakultas || null;
+    const resolvedPhotoUrl = resolvePhotoUrl(req, user.photo_url);
 
     return res.json({
       success: true,
@@ -424,7 +431,9 @@ router.get(
         name: user.name,
         email: user.email || null,
         role: portalRole,
-        institution: resolvedInstitution
+        institution: resolvedInstitution,
+        photo_url: resolvedPhotoUrl,
+        photoUrl: resolvedPhotoUrl
       },
       user: {
         id: user.id,
@@ -435,6 +444,8 @@ router.get(
         portalRole,
         prodi: user.prodi,
         institution: resolvedInstitution,
+        photo_url: resolvedPhotoUrl,
+        photoUrl: resolvedPhotoUrl,
         tipe: user.role === "mahasiswa" ? user.student_tipe : undefined,
         status: user.role === "mahasiswa" ? user.student_status : undefined,
         studentStatus: user.role === "mahasiswa" ? user.student_status : undefined

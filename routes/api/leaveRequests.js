@@ -12,6 +12,7 @@ const crypto = require("crypto");
 const { requireSafeId } = require("../../utils/securityValidation");
 const { getJakartaMonthBounds } = require("../../utils/jakartaWeek");
 const { syncStudentLeaveToPicket } = require("../../utils/picketService");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 const {
   ensureWfhQuotaRequestsTable,
   getApprovedWfhBonusForStudent
@@ -204,7 +205,8 @@ async function removeLeaveAttachment(fileUrl) {
   }
 }
 
-function mapLeaveRequestRow(row) {
+function mapLeaveRequestRow(row, req = null) {
+  const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url || row.studentPhotoUrl);
   return {
     ...row,
     kategori_kegiatan: row.kategori_kegiatan || null,
@@ -217,7 +219,8 @@ function mapLeaveRequestRow(row) {
     fileName: row.file_name || null,
     created_at: row.created_at || null,
     createdAt: row.created_at || null,
-    student_photo_url: row.student_photo_url || null
+    student_photo_url: studentPhotoUrl,
+    studentPhotoUrl
   };
 }
 
@@ -290,6 +293,7 @@ router.get(
         lr.student_id,
         su.name AS student_name,
         su.initials AS student_initials,
+        su.photo_url AS student_photo_url,
         s.nim,
         lr.project_id,
         rp.short_title AS project_name,
@@ -325,7 +329,7 @@ router.get(
       params
     );
 
-    res.json(result.rows.map(mapLeaveRequestRow));
+    res.json(result.rows.map((row) => mapLeaveRequestRow(row, req)));
   })
 );
 
@@ -344,6 +348,7 @@ router.get(
         lr.student_id,
         su.name AS student_name,
         su.initials AS student_initials,
+        su.photo_url AS student_photo_url,
         s.nim,
         lr.project_id,
         rp.short_title AS project_name,
@@ -392,7 +397,7 @@ router.get(
       }
     }
 
-    res.json(mapLeaveRequestRow(lr));
+    res.json(mapLeaveRequestRow(lr, req));
   })
 );
 

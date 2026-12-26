@@ -3,6 +3,7 @@ const asyncHandler = require("../../utils/asyncHandler");
 const { query } = require("../../db/pool");
 const { buildWhereClause } = require("../../utils/queryFilters");
 const { parseBoundedLimit, requireEnum } = require("../../utils/securityValidation");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
 
@@ -33,7 +34,16 @@ router.get(
       params
     );
 
-    res.json(result.rows);
+    res.json(
+      result.rows.map((row) => {
+        const userPhotoUrl = resolvePhotoUrl(req, row.user_photo_url);
+        return {
+          ...row,
+          user_photo_url: userPhotoUrl,
+          userPhotoUrl
+        };
+      })
+    );
   })
 );
 

@@ -17,6 +17,11 @@ const {
 const { cleanupAlumniPicketData } = require("../../utils/picketService");
 const { resolveStudentId } = require("../../utils/studentResolver");
 const {
+  extractCanonicalProfileUploadPath,
+  normalizeStoredProfilePhotoUrl,
+  resolvePhotoUrl
+} = require("../../utils/photoUrl");
+const {
   ensureEventPortalTables,
   formatZodErrors,
   mapPortalRole,
@@ -85,7 +90,7 @@ async function enforceProfileOwnership(req, res, targetUserId) {
   return false;
 }
 
-async function fetchPortalProfile(userId) {
+async function fetchPortalProfile(userId, req = null) {
   const result = await query(
     `
     SELECT
@@ -95,6 +100,7 @@ async function fetchPortalProfile(userId) {
       u.phone,
       u.institution,
       u.role,
+      u.photo_url,
       COALESCE(u.is_verified, TRUE) AS is_verified,
       s.phone AS student_phone,
       s.fakultas AS student_fakultas,
@@ -113,6 +119,7 @@ async function fetchPortalProfile(userId) {
 
   if (result.rowCount === 0) return null;
   const row = result.rows[0];
+  const photoUrl = resolvePhotoUrl(req, row.photo_url);
   return {
     userId: row.id,
     name: row.name,
@@ -120,6 +127,8 @@ async function fetchPortalProfile(userId) {
     whatsapp: row.phone || row.student_phone || null,
     institution: row.institution || row.student_fakultas || null,
     role: mapPortalRole(row.role),
+    photo_url: photoUrl,
+    photoUrl,
     isVerified: Boolean(row.is_verified),
     eventsCount: Number(row.events_count || 0)
   };
@@ -282,31 +291,6 @@ async function ensureProfileNimAvailable(nim, excludeUserId = null) {
   }
 }
 
-function getRequestBaseUrl(req) {
-  const protocol = req.headers["x-forwarded-proto"] || req.protocol || "http";
-  const host = req.headers["x-forwarded-host"] || req.headers.host;
-
-  if (!host) return "";
-
-  return `${protocol}://${host}`;
-}
-
-function resolvePhotoUrl(req, value) {
-  const photoUrl = String(value || "").trim();
-
-  if (!photoUrl) return null;
-
-  if (/^https?:\/\//i.test(photoUrl)) {
-    return photoUrl;
-  }
-
-  if (photoUrl.startsWith("/")) {
-    return `${getRequestBaseUrl(req)}${photoUrl}`;
-  }
-
-  return photoUrl;
-}
-
 function mapProfileRow(row, req) {
   const wfhSummary = buildWfhQuotaSummary({
     baseWfhQuota: row.wfh_quota,
@@ -355,13 +339,13 @@ function sanitizeFilenameBase(name) {
 }
 
 function resolveProfilePhotoPath(photoUrl) {
-  const normalized = String(photoUrl || "").trim();
+  const canonicalPath = extractCanonicalProfileUploadPath(photoUrl);
 
-  if (!normalized.startsWith("/uploads/profile/")) {
+  if (!canonicalPath) {
     return null;
   }
 
-  return path.join(PROFILE_UPLOAD_DIR, path.basename(normalized));
+  return path.join(PROFILE_UPLOAD_DIR, path.basename(canonicalPath.split("?")[0]));
 }
 
 async function removeProfilePhoto(photoUrl) {
@@ -440,7 +424,7 @@ router.get(
     }
 
     await ensureEventPortalTables();
-    const profile = await fetchPortalProfile(req.authUser.id);
+    const profile = await fetchPortalProfile(req.authUser.id, req);
     if (!profile) {
       return sendPortalError(res, 404, "Profil pengguna tidak ditemukan.");
     }
@@ -518,7 +502,7 @@ router.patch(
       );
     }
 
-    const profile = await fetchPortalProfile(req.authUser.id);
+    const profile = await fetchPortalProfile(req.authUser.id, req);
     return sendPortalSuccess(res, profile);
   })
 );
@@ -902,7 +886,7 @@ router.patch(
     const normalizedFakultas = hasFakultas ? normalizeOptionalText(fakultas) : null;
     const normalizedPembimbing = hasPembimbing ? normalizeOptionalText(pembimbing) : null;
     const normalizedBio = hasBio ? normalizeOptionalText(bio) : null;
-    const nextPhotoUrl = photoUrl ?? photoUrlSnake ?? null;
+    const nextPhotoUrl = normalizeStoredProfilePhotoUrl(photoUrl ?? photoUrlSnake ?? null);
 
     const existingUser = await query(
       `

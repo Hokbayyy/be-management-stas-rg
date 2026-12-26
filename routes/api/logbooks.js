@@ -8,6 +8,7 @@ const fs = require("fs/promises");
 const path = require("path");
 const crypto = require("crypto");
 const { requireSafeId } = require("../../utils/securityValidation");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
 const LOGBOOK_UPLOAD_DIR = path.join(__dirname, "../../public/uploads/logbooks");
@@ -295,7 +296,16 @@ router.get(
       params
     );
 
-    res.json(result.rows);
+    res.json(
+      result.rows.map((row) => {
+        const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url);
+        return {
+          ...row,
+          student_photo_url: studentPhotoUrl,
+          studentPhotoUrl
+        };
+      })
+    );
   })
 );
 

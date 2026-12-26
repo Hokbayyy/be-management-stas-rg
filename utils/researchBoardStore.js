@@ -709,6 +709,10 @@ function buildTaskDto(taskRow, maps, includeComments = false) {
     createdBy: taskRow.created_by,
     created_by_name: taskRow.created_by_name,
     createdByName: taskRow.created_by_name,
+    created_by_initials: taskRow.created_by_initials || null,
+    createdByInitials: taskRow.created_by_initials || null,
+    created_by_photo_url: taskRow.created_by_photo_url || null,
+    createdByPhotoUrl: taskRow.created_by_photo_url || null,
     created_at: taskRow.created_at,
     createdAt: taskRow.created_at,
     updated_at: taskRow.updated_at,
@@ -736,7 +740,7 @@ async function fetchTaskCollection(projectId, { includeComments = false } = {}) 
            t.tag, t.progress, t.created_by, t.created_at, t.updated_at, t.sort_order,
            t.sprint_id, t.story_points, t.division_id,
            division.name AS division_name, division.is_active AS division_is_active,
-           u.name AS created_by_name
+           u.name AS created_by_name, u.initials AS created_by_initials, u.photo_url AS created_by_photo_url
     FROM research_board_tasks t
     LEFT JOIN users u ON u.id = t.created_by
     LEFT JOIN research_divisions division ON division.id = t.division_id
@@ -755,7 +759,7 @@ async function fetchTaskCollection(projectId, { includeComments = false } = {}) 
   const [assigneeResult, subtaskResult, attachmentResult, commentCountResult, commentResult] = await Promise.all([
     query(
       `
-      SELECT a.task_id, a.user_id, u.name, u.initials, u.role
+      SELECT a.task_id, a.user_id, u.name, u.initials, u.photo_url, u.role
       FROM research_board_task_assignees a
       JOIN users u ON u.id = a.user_id
       WHERE a.task_id = ANY($1::text[])
@@ -795,6 +799,7 @@ async function fetchTaskCollection(projectId, { includeComments = false } = {}) 
       ? query(
           `
           SELECT c.id, c.task_id, c.author_id, COALESCE(c.author_name, u.name) AS author_name,
+                 u.photo_url AS author_photo_url,
                  c.text, c.created_at, c.updated_at
           FROM research_board_task_comments c
           LEFT JOIN users u ON u.id = c.author_id
@@ -821,6 +826,8 @@ async function fetchTaskCollection(projectId, { includeComments = false } = {}) 
       userId: row.user_id,
       name: row.name,
       initials: row.initials,
+      photo_url: row.photo_url || null,
+      photoUrl: row.photo_url || null,
       role: row.role
     });
   });
@@ -885,6 +892,8 @@ async function fetchTaskCollection(projectId, { includeComments = false } = {}) 
       authorId: row.author_id,
       author_name: row.author_name,
       authorName: row.author_name,
+      author_photo_url: row.author_photo_url || null,
+      authorPhotoUrl: row.author_photo_url || null,
       text: row.text,
       created_at: row.created_at,
       createdAt: row.created_at,
@@ -911,7 +920,7 @@ async function fetchBoardSnapshot(projectId) {
              rp.category, rp.description, rp.funding, rp.repositori, rp.attachment_link,
              rp.research_type, rp.agreement_type, rp.agreement_start_date, rp.agreement_end_date,
              rp.agreement_file_url, rp.proposal_file_url, rp.rab_file_url,
-             l.id AS supervisor_id, u.name AS supervisor_name, u.initials AS supervisor_initials
+             l.id AS supervisor_id, u.name AS supervisor_name, u.initials AS supervisor_initials, u.photo_url AS supervisor_photo_url
       FROM research_projects rp
       LEFT JOIN lecturers l ON l.id = rp.supervisor_lecturer_id
       LEFT JOIN users u ON u.id = l.user_id

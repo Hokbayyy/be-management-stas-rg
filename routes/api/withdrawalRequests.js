@@ -6,6 +6,7 @@ const { extractRole } = require("../../utils/roleGuard");
 const { resolveStudentId } = require("../../utils/studentResolver");
 const { createNotification } = require("../../utils/notificationService");
 const { cleanupAlumniPicketData } = require("../../utils/picketService");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
 
@@ -35,6 +36,15 @@ async function writeAuditLog(userId, userRole, action, target, detail) {
     // Audit log failure tidak boleh menghentikan proses utama
     console.error("[WithdrawalRequests] Audit log failed:", err.message);
   }
+}
+
+function mapWithdrawalRow(row, req = null) {
+  const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url || row.studentPhotoUrl);
+  return {
+    ...row,
+    student_photo_url: studentPhotoUrl,
+    studentPhotoUrl
+  };
 }
 
 // Query SELECT lengkap untuk semua endpoint yang perlu return rich response
@@ -114,7 +124,7 @@ router.get(
       params
     );
 
-    res.json(result.rows);
+    res.json(result.rows.map((row) => mapWithdrawalRow(row, req)));
   })
 );
 
@@ -150,7 +160,7 @@ router.get(
       return res.status(403).json({ message: "Akses ditolak." });
     }
 
-    res.json(wr);
+    res.json(mapWithdrawalRow(wr, req));
   })
 );
 

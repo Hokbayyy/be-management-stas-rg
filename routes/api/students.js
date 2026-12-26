@@ -10,6 +10,7 @@ const {
   resolveSortDirection
 } = require("../../utils/securityValidation");
 const { getJakartaMonthBounds } = require("../../utils/jakartaWeek");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 const crypto = require("crypto");
 const { createNotification } = require("../../utils/notificationService");
 const {
@@ -509,31 +510,6 @@ async function syncStudentResearchMemberships({ userId, studentStatus = null, re
   ).catch(() => {});
 
   invalidateSpecificStudentResearchRolesCache();
-}
-
-function getRequestBaseUrl(req) {
-  const protocol = req.headers["x-forwarded-proto"] || req.protocol || "http";
-  const host = req.headers["x-forwarded-host"] || req.headers.host;
-
-  if (!host) return "";
-
-  return `${protocol}://${host}`;
-}
-
-function resolvePhotoUrl(req, value) {
-  const photoUrl = String(value || "").trim();
-
-  if (!photoUrl) return null;
-
-  if (/^https?:\/\//i.test(photoUrl)) {
-    return photoUrl;
-  }
-
-  if (photoUrl.startsWith("/")) {
-    return `${getRequestBaseUrl(req)}${photoUrl}`;
-  }
-
-  return photoUrl;
 }
 
 function mapStudentRow(row, req) {

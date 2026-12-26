@@ -1009,6 +1009,10 @@ function mapAssignment(row) {
     studentId: row.student_id,
     student_name: row.student_name || null,
     studentName: row.student_name || null,
+    student_initials: row.student_initials || null,
+    studentInitials: row.student_initials || null,
+    student_photo_url: row.student_photo_url || null,
+    studentPhotoUrl: row.student_photo_url || null,
     nim: row.nim || null,
     task_id: row.task_id,
     taskId: row.task_id,
@@ -1145,6 +1149,10 @@ function mapSubmission(row) {
     studentId: row.student_id,
     student_name: row.student_name || null,
     studentName: row.student_name || null,
+    student_initials: row.student_initials || null,
+    studentInitials: row.student_initials || null,
+    student_photo_url: row.student_photo_url || null,
+    studentPhotoUrl: row.student_photo_url || null,
     nim: row.nim || null,
     date: row.date_text || row.date,
     photo_url: row.photo_url,
@@ -1178,6 +1186,10 @@ function mapLeaveRequest(row) {
     studentId: row.student_id,
     student_name: row.student_name || null,
     studentName: row.student_name || null,
+    student_initials: row.student_initials || null,
+    studentInitials: row.student_initials || null,
+    student_photo_url: row.student_photo_url || null,
+    studentPhotoUrl: row.student_photo_url || null,
     nim: row.nim || null,
     date: row.date_text || row.date,
     reason: row.reason,
@@ -1583,7 +1595,7 @@ async function listPicketStudentOptions() {
   await ensurePicketTables();
   const result = await query(
     `
-    SELECT s.id, s.nim, s.tipe, s.status, u.name, u.initials,
+    SELECT s.id, s.nim, s.tipe, s.status, u.name, u.initials, u.photo_url,
            psd.day_id, TO_CHAR(psd.effective_from, 'YYYY-MM-DD') AS effective_from_text,
            pd.name AS day_name
     FROM students s
@@ -1604,6 +1616,10 @@ async function listPicketStudentOptions() {
     studentName: row.name,
     nim: row.nim || null,
     initials: row.initials || String(row.name || "M").slice(0, 2).toUpperCase(),
+    photo_url: row.photo_url || null,
+    photoUrl: row.photo_url || null,
+    student_photo_url: row.photo_url || null,
+    studentPhotoUrl: row.photo_url || null,
     tipe: row.tipe || null,
     status: row.status,
     is_alumni: row.status === "Alumni" || row.status === "Lulus",
@@ -2274,6 +2290,10 @@ function mapPicketStudentDay(row) {
     studentId: row.student_id,
     student_name: row.student_name || null,
     studentName: row.student_name || null,
+    student_initials: row.student_initials || null,
+    studentInitials: row.student_initials || null,
+    student_photo_url: row.student_photo_url || null,
+    studentPhotoUrl: row.student_photo_url || null,
     nim: row.nim || null,
     day_id: Number(row.day_id),
     dayId: Number(row.day_id),
@@ -3899,7 +3919,7 @@ async function listPicketLeaveRequests({ studentId = null, date = null } = {}) {
     `
     SELECT plr.*, TO_CHAR(plr.date, 'YYYY-MM-DD') AS date_text,
            TO_CHAR(plr.replacement_date, 'YYYY-MM-DD') AS replacement_date_text,
-           s.nim, u.name AS student_name
+           s.nim, u.name AS student_name, u.initials AS student_initials, u.photo_url AS student_photo_url
     FROM picket_leave_requests plr
     JOIN students s ON s.id = plr.student_id
     JOIN users u ON u.id = s.user_id

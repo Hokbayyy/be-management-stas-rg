@@ -22,6 +22,7 @@ const { findNonWorkingDayForDate, getHolidayRules } = require("../../utils/holid
 const { listEffectivePicketHolidays } = require("../../utils/effectivePicketHolidays");
 const { ensureStudentDocumentsTable, fetchStudentDocuments } = require("../../utils/studentDocuments");
 const { ensurePicketTables } = require("../../utils/picketService");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 const {
   buildAttendanceHistory,
   buildAttendanceMonthlyStats,
@@ -145,7 +146,7 @@ router.get(
       query("SELECT COUNT(*)::int AS total FROM dc_official_documents"),
       query(
         `
-        SELECT le.id, le.date, le.title, su.name AS student_name, rp.short_title AS project_name
+        SELECT le.id, le.date, le.title, su.name AS student_name, su.initials AS student_initials, su.photo_url AS student_photo_url, rp.short_title AS project_name
         FROM logbook_entries le
         JOIN students s ON s.id = le.student_id
         JOIN users su ON su.id = s.user_id
@@ -165,7 +166,14 @@ router.get(
       suratMenunggu: lettersPending.rows[0].total,
       kelulusanMenunggu: graduationPending.rows[0].total,
       totalDokumen: documents.rows[0].total,
-      logbookTerbaru: latestLogbooks.rows
+      logbookTerbaru: latestLogbooks.rows.map((row) => {
+        const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url);
+        return {
+          ...row,
+          student_photo_url: studentPhotoUrl,
+          studentPhotoUrl
+        };
+      })
     });
   })
 );
@@ -231,18 +239,22 @@ router.get(
       [weekStart, queryEnd, effectivePicketHolidayDates]
     );
 
-    const items = result.rows.map((row) => ({
-      studentId: row.student_id,
-      studentName: row.student_name,
-      studentInitials: row.student_initials,
-      studentPhotoUrl: row.student_photo_url,
-      nim: row.nim,
-      missedCount: Number(row.missed_count) || 0,
-      missedDates: row.missed_dates || [],
-      taskNames: row.task_names || [],
-      lastMissedDate: row.last_missed_date,
-      status: "Belum Submit"
-    }));
+    const items = result.rows.map((row) => {
+      const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url);
+      return {
+        studentId: row.student_id,
+        studentName: row.student_name,
+        studentInitials: row.student_initials,
+        student_photo_url: studentPhotoUrl,
+        studentPhotoUrl,
+        nim: row.nim,
+        missedCount: Number(row.missed_count) || 0,
+        missedDates: row.missed_dates || [],
+        taskNames: row.task_names || [],
+        lastMissedDate: row.last_missed_date,
+        status: "Belum Submit"
+      };
+    });
 
     return res.json({
       weekStart,
@@ -409,33 +421,38 @@ router.get(
       )
     ]);
 
-    const mapWarningItem = (row, type) => ({
-      id: `${type}:${row.student_id}:${row.reference_date || row.reference_period}`,
-      type,
-      student_id: row.student_id,
-      studentId: row.student_id,
-      recipient_user_id: row.recipient_user_id,
-      recipientUserId: row.recipient_user_id,
-      student_name: row.student_name,
-      studentName: row.student_name,
-      student_initials: row.student_initials,
-      studentInitials: row.student_initials,
-      nim: row.nim,
-      reference_date: row.reference_date || null,
-      referenceDate: row.reference_date || null,
-      reference_period: row.reference_period || null,
-      referencePeriod: row.reference_period || null,
-      attendance_status: row.attendance_status || null,
-      attendanceStatus: row.attendance_status || null,
-      can_send_notification: type !== "attendance_absent",
-      canSendNotification: type !== "attendance_absent",
-      can_review: type === "attendance_absent",
-      canReview: type === "attendance_absent",
-      current_hours: row.current_hours != null ? Number(row.current_hours) : null,
-      currentHours: row.current_hours != null ? Number(row.current_hours) : null,
-      target_hours: row.target_hours != null ? Number(row.target_hours) : null,
-      targetHours: row.target_hours != null ? Number(row.target_hours) : null
-    });
+    const mapWarningItem = (row, type) => {
+      const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url);
+      return {
+        id: `${type}:${row.student_id}:${row.reference_date || row.reference_period}`,
+        type,
+        student_id: row.student_id,
+        studentId: row.student_id,
+        recipient_user_id: row.recipient_user_id,
+        recipientUserId: row.recipient_user_id,
+        student_name: row.student_name,
+        studentName: row.student_name,
+        student_initials: row.student_initials,
+        studentInitials: row.student_initials,
+        student_photo_url: studentPhotoUrl,
+        studentPhotoUrl,
+        nim: row.nim,
+        reference_date: row.reference_date || null,
+        referenceDate: row.reference_date || null,
+        reference_period: row.reference_period || null,
+        referencePeriod: row.reference_period || null,
+        attendance_status: row.attendance_status || null,
+        attendanceStatus: row.attendance_status || null,
+        can_send_notification: type !== "attendance_absent",
+        canSendNotification: type !== "attendance_absent",
+        can_review: type === "attendance_absent",
+        canReview: type === "attendance_absent",
+        current_hours: row.current_hours != null ? Number(row.current_hours) : null,
+        currentHours: row.current_hours != null ? Number(row.current_hours) : null,
+        target_hours: row.target_hours != null ? Number(row.target_hours) : null,
+        targetHours: row.target_hours != null ? Number(row.target_hours) : null
+      };
+    };
 
     const attendanceAbsentWarnings = attendanceSectionActive
       ? attendanceAbsentRows.rows.map((row) => mapWarningItem(row, "attendance_absent"))
@@ -1117,7 +1134,7 @@ router.get(
       ),
       query(
         `
-        SELECT le.id, le.title, le.date, su.name AS student_name, rp.short_title AS project_name
+        SELECT le.id, le.title, le.date, su.name AS student_name, su.initials AS student_initials, su.photo_url AS student_photo_url, rp.short_title AS project_name
         FROM logbook_entries le
         JOIN students s ON s.id = le.student_id
         JOIN users su ON su.id = s.user_id
@@ -1131,7 +1148,7 @@ router.get(
       ),
       query(
         `
-        SELECT lr.id, lr.status, lr.alasan, lr.periode_start, lr.periode_end, lr.durasi, su.name AS student_name
+        SELECT lr.id, lr.status, lr.alasan, lr.periode_start, lr.periode_end, lr.durasi, su.name AS student_name, su.initials AS student_initials, su.photo_url AS student_photo_url
         FROM leave_requests lr
         JOIN students s ON s.id = lr.student_id
         JOIN users su ON su.id = s.user_id
@@ -1207,8 +1224,22 @@ router.get(
         review: boardRows.rows.find((row) => row.project_id === item.id)?.review || 0,
         done: boardRows.rows.find((row) => row.project_id === item.id)?.done || 0
       })),
-      pendingLogs: pendingLogRows.rows,
-      pendingLeaves: leaveRows.rows,
+      pendingLogs: pendingLogRows.rows.map((row) => {
+        const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url);
+        return {
+          ...row,
+          student_photo_url: studentPhotoUrl,
+          studentPhotoUrl
+        };
+      }),
+      pendingLeaves: leaveRows.rows.map((row) => {
+        const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url);
+        return {
+          ...row,
+          student_photo_url: studentPhotoUrl,
+          studentPhotoUrl
+        };
+      }),
       deadlines: deadlineRows.rows.map((item) => ({
         riset: item.riset,
         task: item.task,

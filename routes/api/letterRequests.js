@@ -9,6 +9,7 @@ const fs = require("fs/promises");
 const path = require("path");
 const crypto = require("crypto");
 const { requireSafeId } = require("../../utils/securityValidation");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
 router.param("id", (req, res, next, value) => {
@@ -209,7 +210,8 @@ function buildLetterRequestId(requesterType) {
   return `${prefix}-${Date.now()}-${require("crypto").randomUUID().slice(0, 8)}`;
 }
 
-function mapLetterRequestRow(row) {
+function mapLetterRequestRow(row, req = null) {
+  const studentPhotoUrl = resolvePhotoUrl(req, row.student_photo_url || row.studentPhotoUrl);
   return {
     id: row.id,
     requesterType: row.requester_type,
@@ -220,7 +222,8 @@ function mapLetterRequestRow(row) {
     requester_name: row.requester_name,
     studentId: row.student_id,
     student_id: row.student_id,
-    student_photo_url: row.student_photo_url || null,
+    student_photo_url: studentPhotoUrl,
+    studentPhotoUrl,
     student_name: row.student_name,
     student_initials: row.student_initials,
     nim: row.nim,
@@ -243,7 +246,7 @@ function mapLetterRequestRow(row) {
   };
 }
 
-async function fetchLetterRequestById(id) {
+async function fetchLetterRequestById(id, req = null) {
   const result = await query(
     `
     SELECT lr.id, lr.student_id, lr.requester_type, lr.requester_id,
@@ -270,7 +273,7 @@ async function fetchLetterRequestById(id) {
   );
 
   if (result.rowCount === 0) return null;
-  return mapLetterRequestRow(result.rows[0]);
+  return mapLetterRequestRow(result.rows[0], req);
 }
 
 function sanitizeFilenameBase(name) {
@@ -417,7 +420,7 @@ router.get(
       params
     );
 
-    res.json(result.rows.map(mapLetterRequestRow));
+    res.json(result.rows.map((row) => mapLetterRequestRow(row, req)));
   })
 );
 
@@ -513,7 +516,7 @@ router.post(
       ]
     );
 
-    const createdRequest = await fetchLetterRequestById(letterRequestId);
+    const createdRequest = await fetchLetterRequestById(letterRequestId, req);
 
     const operatorsResult = await query("SELECT id FROM users WHERE role = 'operator' AND is_active = TRUE");
     await Promise.all(
@@ -665,7 +668,7 @@ router.post(
       db.release();
     }
 
-    const updatedRequest = await fetchLetterRequestById(letterRequestId);
+    const updatedRequest = await fetchLetterRequestById(letterRequestId, req);
     const history = await query(
       `
       SELECT lng.*, u.name AS generated_by_name
@@ -734,7 +737,7 @@ router.patch(
       return res.status(404).json({ message: "Pengajuan surat tidak ditemukan." });
     }
 
-    const updatedRequest = await fetchLetterRequestById(req.params.id);
+    const updatedRequest = await fetchLetterRequestById(req.params.id, req);
     await query(
       `
       INSERT INTO audit_logs (id, user_id, user_role, action, target, detail)

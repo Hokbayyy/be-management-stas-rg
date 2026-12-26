@@ -749,7 +749,7 @@ async function getEvaluationGroupById(groupId, executor = query) {
   const manualStudents = await runQuery(
     executor,
     `
-    SELECT egs.*, s.nim, u.name AS student_name
+    SELECT egs.*, s.nim, u.name AS student_name, u.initials AS student_initials, u.photo_url AS student_photo_url
     FROM evaluation_group_students egs
     JOIN students s ON s.id = egs.student_id
     JOIN users u ON u.id = s.user_id
@@ -763,7 +763,7 @@ async function getEvaluationGroupById(groupId, executor = query) {
   const evaluators = await runQuery(
     executor,
     `
-    SELECT ege.*, u.name AS evaluator_name, u.email, u.role AS user_role
+    SELECT ege.*, u.name AS evaluator_name, u.initials AS evaluator_initials, u.photo_url AS evaluator_photo_url, u.email, u.role AS user_role
     FROM evaluation_group_evaluators ege
     JOIN users u ON u.id = ege.evaluator_id
     WHERE ege.group_id = $1
@@ -881,7 +881,7 @@ async function listGroupEvaluators(groupId, executor = query) {
   const res = await runQuery(
     executor,
     `
-    SELECT ege.*, u.name AS evaluator_name, u.email, u.role AS user_role
+    SELECT ege.*, u.name AS evaluator_name, u.initials AS evaluator_initials, u.photo_url AS evaluator_photo_url, u.email, u.role AS user_role
     FROM evaluation_group_evaluators ege
     JOIN users u ON u.id = ege.evaluator_id
     WHERE ege.group_id = $1

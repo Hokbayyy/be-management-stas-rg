@@ -5,6 +5,7 @@ const asyncHandler = require("../../utils/asyncHandler");
 const { query } = require("../../db/pool");
 const { extractRole } = require("../../utils/roleGuard");
 const { requireSafeId } = require("../../utils/securityValidation");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
 let ensureOperatorColumnsPromise = null;
@@ -53,7 +54,8 @@ function normalizeStatus(value) {
   return normalized;
 }
 
-function mapOperator(row) {
+function mapOperator(row, req = null) {
+  const photoUrl = resolvePhotoUrl(req, row.photo_url);
   return {
     id: row.id,
     name: row.name,
@@ -61,6 +63,8 @@ function mapOperator(row) {
     email: row.email,
     username: row.username,
     phone: row.phone,
+    photo_url: photoUrl,
+    photoUrl,
     status: row.is_active ? "Aktif" : "Nonaktif",
     role: row.role,
     created_at: row.created_at,
@@ -100,14 +104,14 @@ router.get(
     await ensureOperatorColumns();
     const result = await query(
       `
-      SELECT id, name, initials, email, username, phone, is_active, role, created_at, updated_at
+      SELECT id, name, initials, email, username, phone, photo_url, is_active, role, created_at, updated_at
       FROM users
       WHERE role = 'operator'
       ORDER BY name ASC
       `
     );
 
-    return res.json(result.rows.map(mapOperator));
+    return res.json(result.rows.map((row) => mapOperator(row, req)));
   })
 );
 
@@ -144,7 +148,7 @@ router.post(
         `
         INSERT INTO users (id, name, initials, role, email, username, phone, password_hash, is_active)
         VALUES ($1, $2, $3, 'operator', $4, $5, $6, $7, $8)
-        RETURNING id, name, initials, email, username, phone, is_active, role, created_at, updated_at
+        RETURNING id, name, initials, email, username, phone, photo_url, is_active, role, created_at, updated_at
         `,
         [
           id,
@@ -158,7 +162,7 @@ router.post(
         ]
       );
 
-      return res.status(201).json(mapOperator(result.rows[0]));
+      return res.status(201).json(mapOperator(result.rows[0], req));
     } catch (error) {
       if (handleUniqueError(error, res)) return;
       throw error;
@@ -194,7 +198,7 @@ router.put(
             is_active = CASE WHEN $10::boolean THEN $11 ELSE is_active END,
             updated_at = NOW()
         WHERE id = $1 AND role = 'operator'
-        RETURNING id, name, initials, email, username, phone, is_active, role, created_at, updated_at
+        RETURNING id, name, initials, email, username, phone, photo_url, is_active, role, created_at, updated_at
         `,
         [
           operatorId,
@@ -215,7 +219,7 @@ router.put(
         return res.status(404).json({ message: "Operator tidak ditemukan." });
       }
 
-      return res.json(mapOperator(result.rows[0]));
+      return res.json(mapOperator(result.rows[0], req));
     } catch (error) {
       if (handleUniqueError(error, res)) return;
       throw error;

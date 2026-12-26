@@ -2,6 +2,7 @@ const express = require("express");
 const asyncHandler = require("../../utils/asyncHandler");
 const { query } = require("../../db/pool");
 const bcrypt = require("bcrypt");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
 let ensureLecturerColumnsPromise = null;
@@ -121,7 +122,7 @@ router.get(
       SELECT l.id, l.user_id, l.kode_dosen, l.nip, l.nidn,
              l.asal_kampus, l.pendidikan_terakhir, l.kategori_dosen,
              l.tanggal_persetujuan_anggota,
-             u.name, u.initials, u.email, u.phone,
+             u.name, u.initials, u.email, u.phone, u.photo_url,
              l.departemen, COALESCE(l.jfa, l.jabatan) AS jfa,
              COALESCE(l.jfa, l.jabatan) AS jabatan, l.keahlian,
              l.riset_dipimpin, l.riset_diikuti,
@@ -133,7 +134,16 @@ router.get(
       `
     );
 
-    res.json(result.rows);
+    res.json(
+      result.rows.map((row) => {
+        const photoUrl = resolvePhotoUrl(req, row.photo_url);
+        return {
+          ...row,
+          photo_url: photoUrl,
+          photoUrl
+        };
+      })
+    );
   })
 );
 

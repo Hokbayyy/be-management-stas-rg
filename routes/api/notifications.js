@@ -19,6 +19,7 @@ const {
   recordDashboardReminder,
   resolveDashboardReminderStudentId
 } = require("../../utils/dashboardReminders");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 
 const router = express.Router();
 
@@ -51,7 +52,8 @@ async function resolveRecipientUserId(inputId) {
   return null;
 }
 
-function mapNotificationRow(row) {
+function mapNotificationRow(row, req = null) {
+  const senderPhotoUrl = resolvePhotoUrl(req, row.sender_photo_url || row.senderPhotoUrl);
   return {
     ...row,
     readAt: row.read_at || null,
@@ -59,6 +61,8 @@ function mapNotificationRow(row) {
     recipientUserId: row.recipient_user_id,
     senderUserId: row.sender_user_id,
     senderName: row.sender_name || null,
+    sender_photo_url: senderPhotoUrl,
+    senderPhotoUrl,
     read: row.read_at != null
   };
 }
@@ -155,7 +159,7 @@ router.get(
       params
     );
 
-    res.json(result.rows.map(mapNotificationRow));
+    res.json(result.rows.map((row) => mapNotificationRow(row, req)));
   })
 );
 

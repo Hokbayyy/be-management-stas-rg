@@ -4,6 +4,7 @@ const asyncHandler = require("../../utils/asyncHandler");
 const { createNotification } = require("../../utils/notificationService");
 const { pool, query } = require("../../db/pool");
 const { cleanupAlumniPicketData } = require("../../utils/picketService");
+const { resolvePhotoUrl } = require("../../utils/photoUrl");
 const {
   ensureGraduationSubmissionsTables,
   getRequiredSpecialFieldsForRole,
@@ -325,8 +326,9 @@ function buildProjectResponse({ student, submission, activeProjects, savedProjec
   };
 }
 
-function mapOperatorSubmissionRow(row) {
+function mapOperatorSubmissionRow(row, req = null) {
   const submission = mapSubmissionRow(row);
+  const photoUrl = resolvePhotoUrl(req, row.student_photo_url || row.studentPhotoUrl);
 
   return {
     ...submission,
@@ -343,7 +345,8 @@ function mapOperatorSubmissionRow(row) {
       nim: row.nim,
       name: row.student_name,
       initials: row.student_initials,
-      photoUrl: row.student_photo_url || null,
+      photo_url: photoUrl,
+      photoUrl,
       status: row.student_status,
       tipe: row.student_tipe
     }
@@ -504,7 +507,7 @@ const graduationSubmissionListSelect = `
   ) gp ON gp.submission_id = gs.id
 `;
 
-async function getSubmissionDetailById(submissionId) {
+async function getSubmissionDetailById(submissionId, req = null) {
   const result = await query(
     `
     ${graduationSubmissionListSelect}
@@ -545,7 +548,7 @@ async function getSubmissionDetailById(submissionId) {
   );
 
   return {
-    ...mapOperatorSubmissionRow(result.rows[0]),
+    ...mapOperatorSubmissionRow(result.rows[0], req),
     projects: projectsResult.rows.map(mapSubmissionProjectRow)
   };
 }
@@ -660,7 +663,7 @@ router.get("/", asyncHandler(async (req, res) => {
     params
   );
 
-  res.json(result.rows.map(mapOperatorSubmissionRow));
+  res.json(result.rows.map((row) => mapOperatorSubmissionRow(row, req)));
 }));
 
 router.get(
@@ -913,7 +916,7 @@ router.patch("/:id/projects/:projectRowId/fields/:fieldKey/review", asyncHandler
     }
   }
 
-  const detail = await getSubmissionDetailById(submissionId);
+  const detail = await getSubmissionDetailById(submissionId, req);
   res.json(detail);
 }));
 
@@ -1016,7 +1019,7 @@ router.post("/:id/allow-graduation", asyncHandler(async (req, res) => {
     eventId: `graduation_allow:${submissionId}:${Date.now()}`
   });
 
-  const detail = await getSubmissionDetailById(submissionId);
+  const detail = await getSubmissionDetailById(submissionId, req);
   res.json({
     message: "Akses lulus berhasil diberikan. Mahasiswa sekarang bisa klik Jadi Alumni STAS-RG.",
     ...detail
@@ -1066,7 +1069,7 @@ router.post("/:id/graduate-by-admin", asyncHandler(async (req, res) => {
     certificateEligible: isFulfilled
   });
 
-  const detail = await getSubmissionDetailById(submissionId);
+  const detail = await getSubmissionDetailById(submissionId, req);
   res.json({
     message: isFulfilled
       ? "Mahasiswa berhasil diluluskan menjadi Alumni STAS-RG oleh Admin (Berkas lengkap, sertifikat berhak terbit)."
@@ -1094,7 +1097,7 @@ router.post("/direct-graduate", asyncHandler(async (req, res) => {
     certificateEligible: false
   });
 
-  const detail = await getSubmissionDetailById(result.submissionId);
+  const detail = await getSubmissionDetailById(result.submissionId, req);
   res.json({
     message: "Mahasiswa berhasil diluluskan menjadi Alumni STAS-RG oleh Admin (Dispensasi: berkas belum lengkap, sertifikat ditangguhkan).",
     ...detail
@@ -1413,7 +1416,7 @@ router.get("/:id", asyncHandler(async (req, res) => {
   await ensureGraduationSubmissionsTables();
 
   const submissionId = String(req.params.id || "").trim();
-  const detail = await getSubmissionDetailById(submissionId);
+  const detail = await getSubmissionDetailById(submissionId, req);
 
   if (!detail) {
     return res.status(404).json({ message: "Submit berkas kelulusan tidak ditemukan." });
