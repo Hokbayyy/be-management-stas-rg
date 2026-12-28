@@ -4,6 +4,8 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 
+const { getPrivateUploadDir } = require("../utils/privateUploadGuard");
+
 const enabled = process.env.RUN_WFH_HISTORY_TESTS === "true";
 const sqlFile = file => fs.readFile(path.join(__dirname, "../db", file), "utf8");
 
@@ -53,7 +55,7 @@ test("PostgreSQL WFH history and per-session requests", { skip: !enabled }, asyn
   const router = require("../routes/api/wfhQuotaRequests");
   const { getWfhStudentSettings } = require("../utils/wfhStudentSettings");
   const { getApprovedWfhBonusForStudent } = require("../utils/wfhQuotaBonus");
-  const uploadDir = path.join(__dirname, "../public/uploads/wfh-quota-requests");
+  const uploadDir = getPrivateUploadDir("wfh-quota-requests");
   const form = {
     projectName: "Lab", urgencyCategory: "Lainnya", workSummary: "Tes", deliverableOutput: "Laporan",
     evidenceDataUrl: "data:application/pdf;base64,JVBERi0=", evidenceName: schema + ".pdf"
@@ -209,5 +211,108 @@ test("PostgreSQL WFH history and per-session requests", { skip: !enabled }, asyn
     assert.equal((await settings()).bonusWfhQuota,0);
     assert.equal((await preview()).overtimePreview.totalMinutes,20);
     assert.equal((await call("DELETE","/"+item.id,"u1")).httpStatus,400);
+  });
+
+  await t.test("legacy 045 -> 047 -> 049 -> 050 schema with non-standard claim_type CHECK and NOT NULL columns reconciles cleanly", async () => {
+    const legacySchema = "wfhtest_legacy_" + randomUUID().replaceAll("-", "");
+    await sql("CREATE SCHEMA " + legacySchema);
+    const client = await pool.connect();
+    try {
+      await client.query("SET search_path TO " + legacySchema);
+      await client.query(`
+        CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, initials TEXT NOT NULL DEFAULT 'U', role TEXT NOT NULL);
+        CREATE TABLE students (id TEXT PRIMARY KEY, user_id TEXT UNIQUE NOT NULL REFERENCES users(id), nim TEXT, status TEXT NOT NULL, tipe TEXT NOT NULL, wfh_quota INT NOT NULL DEFAULT 0);
+        CREATE TABLE research_projects (id TEXT PRIMARY KEY, title TEXT NOT NULL, short_title TEXT);
+        CREATE TABLE attendance_records (
+          id TEXT PRIMARY KEY, student_id TEXT NOT NULL REFERENCES students(id), attendance_date DATE NOT NULL,
+          status TEXT NOT NULL, check_in_at TIMESTAMPTZ, check_out_at TIMESTAMPTZ,
+          auto_checkout BOOLEAN NOT NULL DEFAULT FALSE, checkout_source TEXT
+        );
+        CREATE TABLE wfh_quota_requests (
+          id TEXT PRIMARY KEY,
+          student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+          requested_additional_days INTEGER NOT NULL CHECK (requested_additional_days >= 1 AND requested_additional_days <= 31),
+          current_quota_snapshot INTEGER NOT NULL DEFAULT 0,
+          approved_quota_after INTEGER,
+          alasan TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'Menunggu' CHECK (status IN ('Menunggu', 'Disetujui', 'Ditolak')),
+          reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+          reviewed_at TIMESTAMPTZ,
+          review_note TEXT,
+          tanggal_pengajuan DATE NOT NULL DEFAULT CURRENT_DATE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        INSERT INTO users(id,name,role) VALUES ('lu1','Legacy User','mahasiswa');
+        INSERT INTO students(id,user_id,nim,status,tipe,wfh_quota) VALUES ('ls1','lu1','901','Aktif','Magang',2);
+        INSERT INTO wfh_quota_requests(id,student_id,requested_additional_days,alasan) VALUES ('lreq1','ls1',1,'Legacy row');
+      `);
+
+      // Apply 047 then simulate a non-standard legacy CHECK constraint name on claim_type
+      // AND a pre-existing wfh_claim_source_check alongside lingering NOT NULL legacy columns.
+      await client.query(await sqlFile("migrations/047_reconcile_wfh_quota_requests_columns.sql"));
+      await client.query(`
+        ALTER TABLE wfh_quota_requests
+          ADD CONSTRAINT chk_custom_legacy_claim_type CHECK (claim_type IN ('overtime', 'holiday')),
+          ALTER COLUMN requested_additional_days SET NOT NULL,
+          ALTER COLUMN alasan SET NOT NULL
+      `);
+      await client.query(await sqlFile("migrations/049_wfh_overtime_history.sql"));
+      // Re-inject a rogue claim_type check after wfh_claim_source_check exists and verify 050 cleans it up
+      await client.query(`
+        ALTER TABLE wfh_quota_requests
+          ADD CONSTRAINT wfh_quota_requests_claim_type_check1 CHECK (claim_type IN ('overtime', 'holiday')) NOT VALID
+      `);
+      await client.query(await sqlFile("migrations/050_reconcile_wfh_overtime_history_constraints.sql"));
+
+      const remainingClaimChecks = await client.query(`
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'wfh_quota_requests'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) ~* '\\mclaim_type\\M'
+      `);
+      assert.deepEqual(remainingClaimChecks.rows.map(r => r.conname), ["wfh_claim_source_check"]);
+
+      // Verify overtime_history INSERT with NULL attendance_record_id, NULL attendance_date,
+      // NULL requested_additional_days, NULL alasan succeeds cleanly!
+      await client.query(`
+        INSERT INTO wfh_quota_requests (
+          id, student_id, attendance_record_id, claim_type, attendance_date, target_month,
+          requested_days, total_work_hours, overtime_hours, project_name, urgency_category,
+          work_summary, deliverable_output, evidence_url, evidence_name, evidence_mime_type,
+          status, overtime_from, overtime_through
+        ) VALUES (
+          'hist-legacy-1', 'ls1', NULL, 'overtime_history', NULL, '2026-12',
+          1, 0, 3.00, 'Lab', 'Lainnya', 'Ringkasan', 'Output',
+          '/uploads/wfh-quota-requests/test.pdf', 'test.pdf', 'application/pdf',
+          'Menunggu', '2026-12-01'::date, '2026-12-18'::date
+        )
+      `);
+
+      // Verify readHistory handles infinite / null timestamps without throwing PG 22008
+      await client.query(`
+        INSERT INTO attendance_records(id,student_id,attendance_date,status,check_in_at,check_out_at)
+        VALUES
+          ('inf-row','ls1','2026-12-17','Hadir','infinity'::timestamptz,'infinity'::timestamptz),
+          ('ok-row','ls1','2026-12-16','Hadir','2026-12-16T01:00:00Z','2026-12-16T12:00:00Z')
+      `);
+      const { readHistory, computeHistory } = require("../utils/wfhOvertimeHistory");
+      const rows = await readHistory(client, "ls1", "2026-12-01", "2026-12-18", true);
+      const history = computeHistory({
+        studentId: "ls1",
+        userId: "lu1",
+        from: "2026-12-01",
+        today: "2026-12-18",
+        settings: {},
+        records: rows,
+        used: 0,
+        pending: 0
+      });
+      assert.equal(history.preview.totalMinutes, 180);
+      assert.equal(history.preview.requestedDays, 1);
+    } finally {
+      client.release();
+      await sql("DROP SCHEMA IF EXISTS " + legacySchema + " CASCADE");
+    }
   });
 });

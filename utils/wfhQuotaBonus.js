@@ -84,18 +84,6 @@ async function ensureWfhQuotaRequestsTable(clientOrPool = null) {
 
     await run(historySchema);
 
-    if (!clientOrPool) {
-      for (const legacyCol of ["requested_additional_days", "alasan"]) {
-        try {
-          await run(`ALTER TABLE wfh_quota_requests ALTER COLUMN ${legacyCol} DROP NOT NULL`);
-        } catch (err) {
-          if (err?.code && err.code !== "42703") {
-            throw err;
-          }
-        }
-      }
-    }
-
     await run(`
       CREATE UNIQUE INDEX IF NOT EXISTS uq_wfh_quota_requests_active_session
         ON wfh_quota_requests (student_id, attendance_record_id)

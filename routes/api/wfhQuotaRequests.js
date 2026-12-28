@@ -43,6 +43,11 @@ const allocationStatus = `(
 )`;
 
 const { getPrivateUploadDir, removeUploadFileFromAllRoots } = require("../../utils/privateUploadGuard");
+const {
+  assertValidUploadedBuffer,
+  capFilenameBase,
+  resolveContainedUploadPath
+} = require("../../utils/uploadSecurity");
 const EVIDENCE_UPLOAD_DIR = getPrivateUploadDir("wfh-quota-requests");
 
 const MAX_EVIDENCE_SIZE = 5 * 1024 * 1024;
@@ -133,7 +138,6 @@ function validateEvidencePayload(fileDataUrl, originalFileName) {
   }
 
   const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
-  const { assertValidUploadedBuffer, capFilenameBase } = require("../../utils/uploadSecurity");
   assertValidUploadedBuffer(buffer, mimeType, "Isi file bukti kerja tidak sesuai dengan tipe yang diunggah.");
 
   const baseName = capFilenameBase(sanitizeFilenameBase(originalFileName), 60);
@@ -150,8 +154,25 @@ function validateEvidencePayload(fileDataUrl, originalFileName) {
 }
 
 async function writeEvidenceFile(validated) {
-  await fs.mkdir(EVIDENCE_UPLOAD_DIR, { recursive: true });
-  await fs.writeFile(path.join(EVIDENCE_UPLOAD_DIR, validated.storedFileName), validated.buffer);
+  const targetPath = resolveContainedUploadPath(
+    EVIDENCE_UPLOAD_DIR,
+    "/uploads/wfh-quota-requests/",
+    validated?.evidenceUrl
+  );
+  if (!targetPath) {
+    const error = new Error("Path bukti kerja tidak valid.");
+    error.stage = "write_evidence_file";
+    throw error;
+  }
+  try {
+    await fs.mkdir(EVIDENCE_UPLOAD_DIR, { recursive: true });
+    await fs.writeFile(targetPath, validated.buffer);
+  } catch (err) {
+    if (err && typeof err === "object" && !err.stage) {
+      err.stage = "write_evidence_file";
+    }
+    throw err;
+  }
 }
 
 async function removeEvidenceFile(evidenceUrl) {
@@ -427,9 +448,11 @@ router.get(
         monthlyBonusPending += Number(row.requested_days || 1);
       }
 
-      const prev = statusByAttendanceId.get(row.attendance_record_id);
-      if (!prev || (STATUS_PRIORITY[row.status] || 0) > (STATUS_PRIORITY[prev] || 0)) {
-        statusByAttendanceId.set(row.attendance_record_id, row.status);
+      if (row.attendance_record_id != null) {
+        const prev = statusByAttendanceId.get(row.attendance_record_id);
+        if (!prev || (STATUS_PRIORITY[row.status] || 0) > (STATUS_PRIORITY[prev] || 0)) {
+          statusByAttendanceId.set(row.attendance_record_id, row.status);
+        }
       }
     }
 
@@ -476,11 +499,30 @@ router.get(
 
     let overtimePreview;
     if (from !== undefined) {
-      const records = await readHistory(pool, student.id, from, todayIso);
-      overtimePreview = issuePreview(computeHistory({
-        studentId: student.id, userId: student.user_id, from, today: todayIso, settings, records,
-        used: monthlyBonusUsed, pending: monthlyBonusPending
-      }));
+      try {
+        const records = await readHistory(pool, student.id, from, todayIso);
+        overtimePreview = issuePreview(computeHistory({
+          studentId: student.id, userId: student.user_id, from, today: todayIso, settings, records,
+          used: monthlyBonusUsed, pending: monthlyBonusPending
+        }));
+      } catch (error) {
+        console.error("[WFH Overtime History] Preview error", {
+          method: req.method,
+          path: req.originalUrl || req.url,
+          studentId: student.id,
+          overtimeFrom: from,
+          todayIso,
+          pgCode: error?.code || null,
+          constraint: error?.constraint || null,
+          detail: error?.detail || null,
+          table: error?.table || null,
+          column: error?.column || null,
+          syscall: error?.syscall || null,
+          message: error?.message,
+          stack: error?.stack
+        });
+        throw error;
+      }
     }
     res.json({
       manualOvertimeEnabled: true,
@@ -706,7 +748,8 @@ router.post(
          FROM wfh_quota_requests WHERE student_id = $1 AND target_month = $2
            AND status IN ('Menunggu', 'Disetujui')`, [student.id, targetMonth]
       );
-      const { total_days: totalDays, approved } = usage.rows[0];
+      const totalDays = Number(usage.rows[0]?.total_days || 0);
+      const approved = Number(usage.rows[0]?.approved || 0);
       let evaluation;
       let allocations;
       let requestedDays = 1;
@@ -811,7 +854,7 @@ router.post(
         )
         VALUES (
           $1, $2, $3, $4, $5::date, $6, $19, $7, $8,
-          $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'Menunggu', $20, $21
+          $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'Menunggu', $20::date, $21::date
         )
         `,
         [
@@ -851,6 +894,23 @@ router.post(
           code: "DUPLICATE_SESSION_CLAIM"
         });
       }
+      console.error("[WFH Quota Request] Create error", {
+        method: req.method,
+        path: req.originalUrl || req.url,
+        claimType: historyClaim ? "overtime_history" : "session",
+        studentId: student.id,
+        overtimeFrom: historyClaim ? body.overtimeFrom : null,
+        pgCode: error?.code || null,
+        constraint: error?.constraint || null,
+        detail: error?.detail || null,
+        table: error?.table || null,
+        column: error?.column || null,
+        syscall: error?.syscall || null,
+        errno: error?.errno || null,
+        stage: error?.stage || null,
+        message: error?.message,
+        stack: error?.stack
+      });
       throw error;
     } finally {
       client.release();

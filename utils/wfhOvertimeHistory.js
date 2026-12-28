@@ -3,13 +3,33 @@ const { jwtSecret } = require("../config/env");
 const { findNonWorkingDayForDate, getHolidayRules } = require("./holidays");
 const { isSystemAutoCheckout, isWorkStatus, getWfhBonusRules } = require("./wfhQuotaBonus");
 
-const signingKey = jwtSecret || crypto.randomBytes(32);
+const fallbackSigningKey = crypto.randomBytes(32);
 const TOKEN_TTL_MS = 15 * 60 * 1000;
+
+function getSigningKey() {
+  if (typeof jwtSecret === "string" && jwtSecret.length > 0) return jwtSecret;
+  if (Buffer.isBuffer(jwtSecret) && jwtSecret.length > 0) return jwtSecret;
+  return fallbackSigningKey;
+}
+
+function toValidIsoTimestamp(value) {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
 
 function normalizeTimestamp(value) {
   if (!value) return null;
-  const date = value instanceof Date ? value : new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toISOString() : String(value);
+  return toValidIsoTimestamp(value) || String(value);
+}
+
+function normalizeAttendanceDate(row) {
+  const raw = row?.attendance_date_text ?? row?.attendance_date;
+  if (raw instanceof Date && Number.isFinite(raw.getTime())) {
+    return raw.toISOString().slice(0, 10);
+  }
+  const text = typeof raw === "string" ? raw.trim().slice(0, 10) : "";
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : "";
 }
 
 function validStart(value, today) {
@@ -24,7 +44,12 @@ async function readHistory(db, studentId, from, today, lock = false) {
   const result = await db.query(`
     SELECT ar.id, to_char(ar.attendance_date, 'YYYY-MM-DD') AS attendance_date_text,
            ar.check_in_at, ar.check_out_at, ar.status, ar.auto_checkout, ar.checkout_source,
-           extract(epoch FROM ar.check_out_at - ar.check_in_at) AS seconds,
+           CASE
+             WHEN ar.check_in_at IS NOT NULL AND ar.check_out_at IS NOT NULL
+               AND isfinite(ar.check_in_at) AND isfinite(ar.check_out_at)
+             THEN extract(epoch FROM ar.check_out_at - ar.check_in_at)
+             ELSE NULL
+           END AS seconds,
            (SELECT COALESCE(SUM(a.minutes), 0)::int FROM wfh_overtime_allocations a
             JOIN wfh_quota_requests r ON r.id = a.request_id
             WHERE a.attendance_record_id = ar.id AND r.student_id = ar.student_id
@@ -38,31 +63,42 @@ async function readHistory(db, studentId, from, today, lock = false) {
     ORDER BY ar.attendance_date, ar.check_in_at, ar.id
     ${lock ? "FOR UPDATE OF ar" : ""}
   `, [studentId, from, today]);
-  return result.rows;
+  return Array.isArray(result?.rows) ? result.rows : [];
 }
 
-function computeHistory({ studentId, userId, from, today, settings, records, used, pending }) {
+function computeHistory({ studentId, userId, from, today, settings, records, used, pending } = {}) {
   const rules = getWfhBonusRules(settings);
   // Convert fractional settings to an integer threshold without rounding worked time up.
   const minutesPerDay = Math.max(1, Math.ceil(rules.wfhBonusMinOvertimeHours * 60));
-  const available = Math.max(0, rules.wfhBonusMaxMonthlyDays - used - pending);
+  const safeUsed = Number.isFinite(Number(used)) ? Math.max(0, Number(used)) : 0;
+  const safePending = Number.isFinite(Number(pending)) ? Math.max(0, Number(pending)) : 0;
+  const safeToday = typeof today === "string" ? today : "";
+  const available = Math.max(0, rules.wfhBonusMaxMonthlyDays - safeUsed - safePending);
   const sessions = [];
   const contributingRecords = [];
   let totalMinutes = 0;
-  for (const row of records) {
-    const attendanceDate = row.attendance_date_text;
-    if (!isWorkStatus(row.status) || isSystemAutoCheckout(row) || !row.check_in_at || !row.check_out_at ||
-        findNonWorkingDayForDate(settings, attendanceDate)) continue;
-    const reserved = Number(row.reserved || 0);
-    const seconds = Number(row.seconds);
+  for (const row of Array.isArray(records) ? records : []) {
+    if (!row || typeof row !== "object") continue;
+    const attendanceDate = normalizeAttendanceDate(row);
+    const checkInIso = toValidIsoTimestamp(row.check_in_at);
+    const checkOutIso = toValidIsoTimestamp(row.check_out_at);
+    if (!row.id || !attendanceDate || !isWorkStatus(row.status) || isSystemAutoCheckout(row) ||
+        !checkInIso || !checkOutIso || findNonWorkingDayForDate(settings, attendanceDate)) continue;
+    const reservedRaw = Number(row.reserved ?? 0);
+    if (!Number.isFinite(reservedRaw)) continue;
+    const reserved = Math.max(0, reservedRaw);
+    const seconds = row.seconds != null
+      ? Number(row.seconds)
+      : (Date.parse(checkOutIso) - Date.parse(checkInIso)) / 1000;
+    if (!Number.isFinite(seconds)) continue;
     const minutes = Math.floor((seconds - rules.regularWorkHours * 3600) / 60) - reserved;
     if (!(minutes > 0)) continue;
-    sessions.push({ attendanceDate, minutes, id: row.id, checkIn: row.check_in_at });
+    sessions.push({ attendanceDate, minutes, id: String(row.id), checkIn: checkInIso });
     contributingRecords.push({
-      id: row.id,
+      id: String(row.id),
       attendanceDate,
-      checkIn: normalizeTimestamp(row.check_in_at),
-      checkOut: normalizeTimestamp(row.check_out_at),
+      checkIn: checkInIso,
+      checkOut: checkOutIso,
       seconds,
       reserved
     });
@@ -78,7 +114,7 @@ function computeHistory({ studentId, userId, from, today, settings, records, use
     remaining -= minutes;
   }
   const preview = {
-    overtimeFrom: from, overtimeThrough: today, targetMonth: today.slice(0, 7),
+    overtimeFrom: from, overtimeThrough: safeToday, targetMonth: safeToday.slice(0, 7),
     minutesPerDay, totalMinutes, requestedDays,
     sessions: sessions.map(({ attendanceDate, minutes }) => ({ attendanceDate, minutes }))
   };
@@ -88,8 +124,8 @@ function computeHistory({ studentId, userId, from, today, settings, records, use
     preview,
     rules,
     holidays: getHolidayRules(settings),
-    used,
-    pending,
+    used: safeUsed,
+    pending: safePending,
     contributingRecords,
     allocations: allocations.map(({ id, attendanceDate, checkIn, minutes }) => ({
       id,
@@ -102,7 +138,7 @@ function computeHistory({ studentId, userId, from, today, settings, records, use
 }
 
 function sign(fingerprint, expires) {
-  return crypto.createHmac("sha256", signingKey)
+  return crypto.createHmac("sha256", getSigningKey())
     .update(`wfh-history:v1:${expires}:${fingerprint}`).digest("hex");
 }
 
@@ -138,11 +174,18 @@ function matchesPreview(history, token, now = Date.now()) {
 }
 
 async function insertAllocations(client, requestId, allocations) {
+  if (!Array.isArray(allocations) || allocations.length === 0) return;
+  const payload = allocations.map((item) => ({
+    id: String(item.id),
+    attendanceDate: String(item.attendanceDate),
+    checkIn: toValidIsoTimestamp(item.checkIn) || item.checkIn,
+    minutes: Math.trunc(Number(item.minutes))
+  }));
   await client.query(`
     INSERT INTO wfh_overtime_allocations (request_id, attendance_record_id, attendance_date, check_in_at, minutes)
     SELECT $1, id, "attendanceDate", "checkIn", minutes
     FROM jsonb_to_recordset($2::jsonb) AS a(id text, "attendanceDate" date, "checkIn" timestamptz, minutes int)
-  `, [requestId, JSON.stringify(allocations)]);
+  `, [requestId, JSON.stringify(payload)]);
 }
 
 module.exports = {

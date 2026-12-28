@@ -15,6 +15,10 @@ const {
   getWfhBonusRules
 } = require("../utils/wfhQuotaBonus");
 const { getJakartaDateIso } = require("../utils/attendanceHistory");
+const {
+  getLegacyPublicUploadDir,
+  getPrivateUploadDir
+} = require("../utils/privateUploadGuard");
 
 const TINY_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -1303,11 +1307,263 @@ test("WFH quota requests end-to-end route flow: eligibility, guardrails, cancel,
     assert.equal(budiSetting.wfhRemaining, 1);
   } finally {
     for (const url of createdEvidenceFiles) {
-      const target = path.join(__dirname, "../public", url.replace(/^\/+/, ""));
-      try {
-        fs.unlinkSync(target);
-      } catch {
-        // already removed on cancel
+      const fileName = path.basename(String(url || ""));
+      for (const dir of [
+        getPrivateUploadDir("wfh-quota-requests"),
+        getLegacyPublicUploadDir("wfh-quota-requests")
+      ]) {
+        try {
+          fs.unlinkSync(path.join(dir, fileName));
+        } catch {
+          // already removed on cancel
+        }
+      }
+    }
+    for (const [p, original] of originals.entries()) {
+      if (original) require.cache[p] = original;
+      else delete require.cache[p];
+    }
+  }
+});
+
+test("WFH overtime_history route flow writes evidence to private storage and logs structured 500 diagnostics", async () => {
+  const poolPath = require.resolve("../db/pool");
+  const settingsPath = require.resolve("../config/systemSettingsStore");
+  const notifPath = require.resolve("../utils/notificationService");
+  const wfhBonusPath = require.resolve("../utils/wfhQuotaBonus");
+  const wfhHistoryPath = require.resolve("../utils/wfhOvertimeHistory");
+  const wfhRouterPath = require.resolve("../routes/api/wfhQuotaRequests");
+
+  const cachePaths = [
+    poolPath,
+    settingsPath,
+    notifPath,
+    wfhBonusPath,
+    wfhHistoryPath,
+    wfhRouterPath
+  ];
+  const originals = new Map(cachePaths.map((p) => [p, require.cache[p]]));
+
+  const todayIso = getJakartaDateIso();
+  const prevDateIso = addIsoDays(todayIso, -2);
+  const settings = makeSettings({
+    attendanceRules: {
+      wfhBonusMaxMonthlyDays: 3,
+      wfhBonusMinOvertimeHours: 3,
+      holidays: []
+    }
+  });
+
+  // Pick a guaranteed weekday <= todayIso for overtime accumulation
+  let overtimeDateIso = prevDateIso;
+  for (let offset = 1; offset <= 7; offset += 1) {
+    const candidate = addIsoDays(todayIso, -offset);
+    const day = new Date(`${candidate}T00:00:00Z`).getUTCDay();
+    if (day !== 0 && day !== 6) {
+      overtimeDateIso = candidate;
+      break;
+    }
+  }
+
+  const createdFiles = [];
+  const storedRequests = [];
+  let failInsertWithCheckConstraint = false;
+
+  const mockQuery = async (sql, params = []) => {
+    const text = String(sql).trim();
+    if (/^(--[^\n]*\n\s*)*(BEGIN|COMMIT|ROLLBACK|ALTER|CREATE|DO\s+\$\$)/i.test(text)) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (text.includes("FROM students s") && text.includes("WHERE s.user_id = $1 OR s.id = $1")) {
+      return {
+        rows: [{ id: "STD-HIST-1", user_id: "USR-HIST-1", nim: "9901", tipe: "Magang", status: "Aktif", wfh_quota: 2, name: "Dina Magang" }],
+        rowCount: 1
+      };
+    }
+    if (text.includes("FROM students WHERE id = $1 FOR UPDATE")) {
+      return {
+        rows: [{ id: "STD-HIST-1", user_id: "USR-HIST-1", tipe: "Magang", status: "Aktif" }],
+        rowCount: 1
+      };
+    }
+    if (text.includes("FROM attendance_records ar") && text.includes("BETWEEN $2::date AND $3::date")) {
+      return {
+        rows: [{
+          id: "ATD-HIST-1",
+          attendance_date_text: overtimeDateIso,
+          check_in_at: new Date(`${overtimeDateIso}T01:00:00.000Z`),
+          check_out_at: new Date(`${overtimeDateIso}T12:30:00.000Z`),
+          status: "Hadir",
+          auto_checkout: false,
+          checkout_source: "USER_GPS",
+          seconds: 41400, // 11.5h -> 210 min overtime
+          reserved: 0
+        }],
+        rowCount: 1
+      };
+    }
+    if (text.includes("FROM attendance_records")) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (text.includes("COALESCE(SUM(requested_days), 0)::int AS total_days")) {
+      return { rows: [{ total_days: 0, approved: 0 }], rowCount: 1 };
+    }
+    if (text.includes("SELECT attendance_record_id, status, requested_days")) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (text.includes("INSERT INTO wfh_quota_requests")) {
+      if (failInsertWithCheckConstraint) {
+        const pgErr = new Error('new row for relation "wfh_quota_requests" violates check constraint "legacy_claim_type_check"');
+        pgErr.code = "23514";
+        pgErr.constraint = "legacy_claim_type_check";
+        pgErr.table = "wfh_quota_requests";
+        throw pgErr;
+      }
+      const row = {
+        id: params[0],
+        student_id: params[1],
+        attendance_record_id: params[2],
+        claim_type: params[3],
+        attendance_date_text: params[4],
+        target_month: params[5],
+        requested_days: params[18],
+        total_work_hours: params[6],
+        overtime_hours: params[7],
+        project_id: params[8],
+        project_name: params[9],
+        urgency_category: params[10],
+        work_summary: params[11],
+        deliverable_output: params[12],
+        blockers_next_steps: params[13],
+        supporting_link: params[14],
+        evidence_url: params[15],
+        evidence_name: params[16],
+        evidence_mime_type: params[17],
+        overtime_from: params[19],
+        overtime_through: params[20],
+        overtime_sessions: [{ attendanceDate: overtimeDateIso, minutes: 180 }],
+        status: "Menunggu",
+        student_name: "Dina Magang",
+        nim: "9901",
+        tipe: "Magang"
+      };
+      storedRequests.push(row);
+      createdFiles.push(row.evidence_url);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (text.includes("INSERT INTO wfh_overtime_allocations")) {
+      return { rows: [], rowCount: 1 };
+    }
+    if (text.includes("FROM wfh_quota_requests wqr") && text.includes("WHERE wqr.id = $1")) {
+      const row = storedRequests.find((r) => r.id === params[0]);
+      return row ? { rows: [row], rowCount: 1 } : { rows: [], rowCount: 0 };
+    }
+    if (text.includes("FROM users WHERE role = 'operator'")) {
+      return { rows: [], rowCount: 0 };
+    }
+    return { rows: [], rowCount: 0 };
+  };
+
+  const mockPool = {
+    query: mockQuery,
+    connect: async () => ({ query: mockQuery, release: () => {} })
+  };
+
+  require.cache[poolPath] = { id: poolPath, filename: poolPath, loaded: true, exports: { pool: mockPool, query: mockQuery } };
+  require.cache[settingsPath] = { id: settingsPath, filename: settingsPath, loaded: true, exports: { DEFAULT_SETTINGS, getSettingsAsync: async () => settings } };
+  require.cache[notifPath] = { id: notifPath, filename: notifPath, loaded: true, exports: { createNotification: async () => ({ sent: true }) } };
+  delete require.cache[wfhBonusPath];
+  delete require.cache[wfhHistoryPath];
+  delete require.cache[wfhRouterPath];
+
+  const privateDir = getPrivateUploadDir("wfh-quota-requests");
+  const legacyDir = getLegacyPublicUploadDir("wfh-quota-requests");
+
+  try {
+    const wfhRouter = require("../routes/api/wfhQuotaRequests");
+    const eligibleHandler = findRouteHandler(wfhRouter, "get", "/eligible-sessions");
+    const createHandler = findRouteHandler(wfhRouter, "post", "/");
+
+    const previewRes = await invokeHandler(eligibleHandler, {
+      method: "GET",
+      originalUrl: `/api/v1/wfh-quota-requests/eligible-sessions?overtimeFrom=${overtimeDateIso}`,
+      authUser: { id: "USR-HIST-1", role: "mahasiswa" },
+      query: { overtimeFrom: overtimeDateIso }
+    });
+    assert.equal(previewRes.statusCode, 200);
+    assert.equal(previewRes.body.manualOvertimeEnabled, true);
+    assert.equal(previewRes.body.overtimePreview.totalMinutes, 210);
+    assert.equal(previewRes.body.overtimePreview.requestedDays, 1);
+    assert.ok(previewRes.body.overtimePreview.previewToken);
+
+    const createRes = await invokeHandler(createHandler, {
+      method: "POST",
+      originalUrl: "/api/v1/wfh-quota-requests",
+      authUser: { id: "USR-HIST-1", role: "mahasiswa" },
+      query: {},
+      body: {
+        claimType: "overtime_history",
+        overtimeFrom: overtimeDateIso,
+        previewToken: previewRes.body.overtimePreview.previewToken,
+        projectName: "Kegiatan Lab Umum",
+        urgencyCategory: "Kejar Deadline",
+        workSummary: "Akumulasi lembur riset",
+        deliverableOutput: "Laporan hasil uji",
+        evidenceDataUrl: TINY_PNG_DATA_URL,
+        evidenceName: "bukti-akumulasi.png"
+      }
+    });
+    assert.equal(createRes.statusCode, 201);
+    assert.equal(createRes.body.item.claimType, "overtime_history");
+    const storedName = path.basename(createRes.body.item.evidenceUrl);
+    assert.equal(fs.existsSync(path.join(privateDir, storedName)), true);
+    assert.equal(fs.existsSync(path.join(legacyDir, storedName)), false);
+
+    // Simulate a DB 23514 error and verify structured logging + private upload cleanup
+    failInsertWithCheckConstraint = true;
+    const errorLogs = [];
+    const origError = console.error;
+    console.error = (...args) => errorLogs.push(args);
+    const beforeFiles = new Set(fs.readdirSync(privateDir));
+    try {
+      await assert.rejects(
+        invokeHandler(createHandler, {
+          method: "POST",
+          originalUrl: "/api/v1/wfh-quota-requests",
+          authUser: { id: "USR-HIST-1", role: "mahasiswa" },
+          query: {},
+          body: {
+            claimType: "overtime_history",
+            overtimeFrom: overtimeDateIso,
+            previewToken: previewRes.body.overtimePreview.previewToken,
+            projectName: "Kegiatan Lab Umum",
+            urgencyCategory: "Kejar Deadline",
+            workSummary: "Akumulasi lembur riset",
+            deliverableOutput: "Laporan hasil uji",
+            evidenceDataUrl: TINY_PNG_DATA_URL,
+            evidenceName: "bukti-rollback.png"
+          }
+        }),
+        { code: "23514" }
+      );
+    } finally {
+      console.error = origError;
+    }
+    const afterFiles = new Set(fs.readdirSync(privateDir));
+    assert.deepEqual([...afterFiles].sort(), [...beforeFiles].sort());
+    const logEntry = errorLogs.find((entry) => entry[0] === "[WFH Quota Request] Create error");
+    assert.ok(logEntry);
+    assert.equal(logEntry[1].pgCode, "23514");
+    assert.equal(logEntry[1].constraint, "legacy_claim_type_check");
+  } finally {
+    for (const url of createdFiles) {
+      const fileName = path.basename(String(url || ""));
+      for (const dir of [privateDir, legacyDir]) {
+        try {
+          fs.unlinkSync(path.join(dir, fileName));
+        } catch {
+          // ignore
+        }
       }
     }
     for (const [p, original] of originals.entries()) {

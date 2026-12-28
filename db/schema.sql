@@ -1299,7 +1299,7 @@ CREATE TABLE IF NOT EXISTS wfh_quota_requests (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_wfh_quota_requests_active_session
   ON wfh_quota_requests (student_id, attendance_record_id)
-  WHERE status IN ('Menunggu', 'Disetujui');
+  WHERE status IN ('Menunggu', 'Disetujui') AND attendance_record_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_wfh_quota_requests_student_month_status
   ON wfh_quota_requests (student_id, target_month, status);
 CREATE INDEX IF NOT EXISTS idx_wfh_quota_requests_status_created

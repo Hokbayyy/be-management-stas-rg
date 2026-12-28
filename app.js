@@ -482,7 +482,17 @@ app.use(function (err, req, res, next) {
       console.error("[API Error]", {
         method: req.method,
         path: req.originalUrl || req.url,
+        status: status,
         message: err.message,
+        pgCode: err.code || null,
+        constraint: err.constraint || null,
+        detail: err.detail || null,
+        table: err.table || null,
+        column: err.column || null,
+        syscall: err.syscall || null,
+        errno: err.errno || null,
+        fsPath: err.path || null,
+        stage: err.stage || null,
         stack: err.stack
       });
     }

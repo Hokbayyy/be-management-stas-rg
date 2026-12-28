@@ -6,7 +6,8 @@ const {
   computeHistory,
   issuePreview,
   verifyPreview,
-  matchesPreview
+  matchesPreview,
+  insertAllocations
 } = require("../utils/wfhOvertimeHistory");
 const { getJakartaDateIso } = require("../utils/attendanceHistory");
 
@@ -108,4 +109,50 @@ test("monthly cap, disabled rule and fractional daily threshold", () => {
   const h = make({ wfhBonusMinOvertimeHours: 1.5, wfhBonusMaxMonthlyDays: 1 });
   assert.equal(h.preview.minutesPerDay, 90);
   assert.deepEqual(h.allocations.map(a => a.minutes), [80, 10]);
+});
+
+test("computeHistory, issuePreview, and insertAllocations tolerate null/invalid rows, partial settings, and bad numeric inputs", async () => {
+  const mixed = computeHistory({
+    studentId: "s1",
+    userId: "u1",
+    from: "2026-12-01",
+    today: "2026-12-18",
+    settings: null,
+    used: undefined,
+    pending: Number.NaN,
+    records: [
+      null,
+      {},
+      { id: "bad-date", attendance_date_text: "not-a-date", status: "Hadir", check_in_at: "2026-12-17T01:00:00Z", check_out_at: "2026-12-17T13:00:00Z", seconds: 43200 },
+      { id: "bad-ts", attendance_date_text: "2026-12-17", status: "Hadir", check_in_at: "invalid", check_out_at: "2026-12-17T13:00:00Z", seconds: 43200 },
+      { id: "nan-sec", attendance_date_text: "2026-12-17", status: "Hadir", check_in_at: "2026-12-17T01:00:00Z", check_out_at: "2026-12-17T13:00:00Z", seconds: "NaN" },
+      { id: "nan-res", attendance_date_text: "2026-12-17", status: "Hadir", check_in_at: "2026-12-17T01:00:00Z", check_out_at: "2026-12-17T13:00:00Z", seconds: 43200, reserved: "bad" },
+      {
+        id: "valid-fallback-sec",
+        attendance_date: new Date("2026-12-17T00:00:00Z"),
+        status: "Hadir",
+        check_in_at: new Date("2026-12-17T01:00:00Z"),
+        check_out_at: new Date("2026-12-17T12:30:00Z"),
+        seconds: null,
+        reserved: null
+      }
+    ]
+  });
+
+  assert.equal(mixed.preview.totalMinutes, 210);
+  assert.equal(mixed.preview.requestedDays, 1);
+  assert.equal(mixed.allocations.length, 1);
+  assert.equal(mixed.allocations[0].checkIn, "2026-12-17T01:00:00.000Z");
+
+  const preview = issuePreview(mixed);
+  assert.ok(preview.previewToken);
+  assert.equal(matchesPreview(mixed, preview.previewToken), true);
+
+  const empty = computeHistory({ studentId: "s1", userId: "u1", from: "2026-12-18", today: "2026-12-18", settings: {}, records: null });
+  assert.equal(empty.preview.totalMinutes, 0);
+  assert.equal(issuePreview(empty).previewToken, null);
+
+  let queryCount = 0;
+  await insertAllocations({ query: async () => { queryCount += 1; } }, "REQ-1", []);
+  assert.equal(queryCount, 0);
 });
